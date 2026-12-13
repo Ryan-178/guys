@@ -34,7 +34,18 @@ const ABSOLUTE_DENY: Array<{ test: (a: ActionDescriptor) => boolean; reason: str
     reason: '写入工作区之外的路径',
   },
   {
-    test: (a) => a.tool === 'git.push' && /--force|--hard|-f\b/.test(str(a, 'args')),
+    // 强推：既包括 git.push 工具显式带 force 标记，也包括「用 shell 绕过工具」的写法
+    test: (a) => {
+      if (a.tool === 'git.push') {
+        if (a.args?.force === true) return true;
+        return /--force|--hard|(^|\s)-f(\s|$)/.test(`${str(a, 'branch')} ${str(a, 'flags')}`);
+      }
+      if (a.tool === 'shell.run') {
+        const cmd = str(a, 'command');
+        return /\bgit\s+push\b/.test(cmd) && /--force|--hard|(^|\s)-f(\s|$)/.test(cmd);
+      }
+      return false;
+    },
     reason: '强推会覆盖远端历史',
   },
   {
