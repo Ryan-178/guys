@@ -61,6 +61,15 @@ export interface Artifact {
   ref: string;
 }
 
+/** 随任务一起投递的附件：落在 dataDir/attachments，执行时复制进任务工作区 */
+export interface TaskAttachment {
+  id: string;
+  name: string;
+  /** dataDir 下的绝对路径 */
+  ref: string;
+  bytes: number;
+}
+
 export interface Task {
   id: string;
   title: string;
@@ -81,6 +90,9 @@ export interface Task {
   result?: TaskResult;
   error?: string;
   tags: string[];
+  attachments?: TaskAttachment[];
+  /** 人类对结论的反馈，落在日志里 */
+  feedback?: 'up' | 'down';
   createdAt: number;
   updatedAt: number;
 }
@@ -199,6 +211,8 @@ export interface ChatRequest {
   maxTokens?: number;
   signal?: AbortSignal;
   onToken?: (delta: string) => void;
+  /** 扩展思考：provider 原生支持就用原生，否则退化为提示词要求 */
+  thinking?: boolean;
 }
 
 export interface ChatUsage {
@@ -210,11 +224,15 @@ export interface ChatResponse {
   message: ChatMessage;
   usage: ChatUsage;
   finishReason: 'stop' | 'tool_calls' | 'length' | 'error';
+  /** 模型的推理过程（仅原生支持扩展思考的 provider 会给） */
+  reasoning?: string;
 }
 
 export interface ModelProvider {
   readonly name: string;
   readonly model: string;
+  /** 是否原生支持扩展思考；不支持时由调用方退化为提示词模式 */
+  readonly supportsThinking?: boolean;
   chat(req: ChatRequest): Promise<ChatResponse>;
 }
 
@@ -283,4 +301,8 @@ export interface GuysConfig {
   dataDir: string;
   /** 最多允许多少条待审批，超过则自动降级为排队 */
   maxPendingApprovals: number;
+  /** 扩展思考：让模型先推理再动手 */
+  thinking: boolean;
+  /** Research 模式：允许并鼓励先查资料再动手 */
+  research: boolean;
 }

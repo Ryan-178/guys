@@ -12,41 +12,51 @@ const DEFAULT_BUDGET: TaskBudget = {
   maxWallMs: 15 * 60 * 1000,
 };
 
+export type ProviderName = GuysConfig['provider'];
+
+/** 每个 provider 的 Key 候选环境变量，按优先级 */
+const KEY_ENV: Record<ProviderName, string[]> = {
+  anthropic: ['ANTHROPIC_API_KEY', 'GUYS_API_KEY'],
+  deepseek: ['DEEPSEEK_API_KEY', 'GUYS_API_KEY', 'OPENAI_API_KEY'],
+  mock: [],
+};
+
+export function resolveApiKey(provider: ProviderName, envOf: (n: string) => string | undefined = env): string | undefined {
+  for (const name of KEY_ENV[provider]) {
+    const v = envOf(name);
+    if (v) return v;
+  }
+  return undefined;
+}
+
+export function defaultModel(provider: ProviderName): string {
+  return provider === 'anthropic' ? 'claude-sonnet-4-5-20250929' : provider === 'deepseek' ? 'deepseek-chat' : 'guys-mock-1';
+}
+
+export function defaultBaseUrl(provider: ProviderName): string | undefined {
+  return provider === 'anthropic'
+    ? 'https://api.anthropic.com'
+    : provider === 'deepseek'
+      ? 'https://api.deepseek.com/v1'
+      : undefined;
+}
+
 export function loadConfig(overrides: Partial<GuysConfig> = {}): GuysConfig {
-  const provider = (env('GUYS_PROVIDER') ?? 'mock') as GuysConfig['provider'];
-
-  const apiKey =
-    provider === 'anthropic'
-      ? env('ANTHROPIC_API_KEY') ?? env('GUYS_API_KEY')
-      : env('DEEPSEEK_API_KEY') ?? env('GUYS_API_KEY') ?? env('OPENAI_API_KEY');
-
-  const model =
-    env('GUYS_MODEL') ??
-    (provider === 'anthropic'
-      ? 'claude-sonnet-4-5-20250929'
-      : provider === 'deepseek'
-        ? 'deepseek-chat'
-        : 'guys-mock-1');
-
-  const baseUrl =
-    env('GUYS_BASE_URL') ??
-    (provider === 'anthropic'
-      ? 'https://api.anthropic.com'
-      : provider === 'deepseek'
-        ? 'https://api.deepseek.com/v1'
-        : undefined);
+  const provider = (env('GUYS_PROVIDER') ?? 'mock') as ProviderName;
 
   const base: GuysConfig = {
     autonomy: (env('GUYS_AUTONOMY') as AutonomyMode) ?? 'autonomous',
     concurrency: Number(env('GUYS_CONCURRENCY') ?? 4),
     defaultBudget: DEFAULT_BUDGET,
     provider,
-    model,
-    apiKey,
-    baseUrl,
+    model: env('GUYS_MODEL') ?? defaultModel(provider),
+    apiKey: resolveApiKey(provider),
+    baseUrl: env('GUYS_BASE_URL') ?? defaultBaseUrl(provider),
     serverPort: Number(env('GUYS_PORT') ?? 4310),
     dataDir: resolve(env('GUYS_DATA_DIR') ?? '.guys'),
     maxPendingApprovals: Number(env('GUYS_MAX_PENDING_APPROVALS') ?? 32),
+    thinking: env('GUYS_THINKING') === '1',
+    research: env('GUYS_RESEARCH') === '1',
   };
 
   return { ...base, ...overrides };

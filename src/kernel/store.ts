@@ -24,6 +24,7 @@ export class Store {
   readonly recentEvents: InboundEvent[] = [];
 
   private subs = new Set<(c: StoreChange) => void>();
+  private recordSubs = new Set<(r: JournalRecord) => void>();
 
   constructor(private journal: Journal) {
     for (const record of journal.read()) this.apply(record);
@@ -34,9 +35,22 @@ export class Store {
     return () => this.subs.delete(fn);
   }
 
+  /** 订阅原始日志记录（审计 / 日志面板用），不参与状态投影 */
+  onRecord(fn: (r: JournalRecord) => void): () => void {
+    this.recordSubs.add(fn);
+    return () => this.recordSubs.delete(fn);
+  }
+
   write(type: string, data: unknown): void {
     const record = this.journal.append(type, data);
     this.apply(record);
+    for (const fn of this.recordSubs) {
+      try {
+        fn(record);
+      } catch {
+        /* 订阅者异常不影响主流程 */
+      }
+    }
   }
 
   apply(record: JournalRecord): void {
@@ -57,6 +71,14 @@ export class Store {
       case 'task.updated': {
         const prev = this.tasks.get(d.id);
         const next = { ...(prev ?? {}), ...d } as Task;
+        this.tasks.set(d.id, next);
+        this.emit({ kind: 'task', task: next });
+        break;
+      }
+      case 'task.feedback': {
+        const prev = this.tasks.get(d.id);
+        if (!prev) break;
+        const next = { ...prev, feedback: d.vote as Task['feedback'] } as Task;
         this.tasks.set(d.id, next);
         this.emit({ kind: 'task', task: next });
         break;
@@ -115,6 +137,12 @@ export class Store {
   }
 
   /* --------------------------- 查询 --------------------------- */
+
+  /** 日志尾部若干条原始记录（审计面板用） */
+  tailRecords(limit = 200): JournalRecord[] {
+    const all = this.journal.read();
+    return limit > 0 ? all.slice(-limit) : all;
+  }
 
   listTasks(): Task[] {
     return [...this.tasks.values()].sort((a, b) => b.createdAt - a.createdAt);

@@ -7,6 +7,7 @@ import { estimateTokens } from '../kernel/util.js';
  */
 export class AnthropicProvider implements ModelProvider {
   readonly name = 'anthropic';
+  readonly supportsThinking = true;
 
   constructor(
     readonly model: string,
@@ -22,6 +23,23 @@ export class AnthropicProvider implements ModelProvider {
 
     const messages = toAnthropic(req.messages.filter((m) => m.role !== 'system'));
 
+    // 扩展思考：Anthropic 原生支持。开启后 temperature 必须是 1（或不传），
+    // 且 max_tokens 要盖过 budget_tokens。
+    const thinkingBudget = 2048;
+    const body: Record<string, unknown> = {
+      model: this.model,
+      system: system || undefined,
+      messages,
+      max_tokens: req.thinking ? Math.max(req.maxTokens ?? 4096, thinkingBudget + 2048) : (req.maxTokens ?? 4096),
+      tools: req.tools.map((t) => ({
+        name: t.name,
+        description: t.description,
+        input_schema: t.parameters,
+      })),
+    };
+    if (req.thinking) body.thinking = { type: 'enabled', budget_tokens: thinkingBudget };
+    else body.temperature = req.temperature ?? 0.3;
+
     const res = await fetch(`${this.baseUrl.replace(/\/$/, '')}/v1/messages`, {
       method: 'POST',
       headers: {
@@ -29,18 +47,7 @@ export class AnthropicProvider implements ModelProvider {
         'x-api-key': this.apiKey,
         'anthropic-version': '2023-06-01',
       },
-      body: JSON.stringify({
-        model: this.model,
-        system: system || undefined,
-        messages,
-        max_tokens: req.maxTokens ?? 4096,
-        temperature: req.temperature ?? 0.3,
-        tools: req.tools.map((t) => ({
-          name: t.name,
-          description: t.description,
-          input_schema: t.parameters,
-        })),
-      }),
+      body: JSON.stringify(body),
       signal: req.signal,
     });
 
@@ -52,6 +59,11 @@ export class AnthropicProvider implements ModelProvider {
     const json: any = await res.json();
     const blocks: any[] = json.content ?? [];
     const text = blocks.filter((b) => b.type === 'text').map((b) => b.text).join('');
+    const reasoning = blocks
+      .filter((b) => b.type === 'thinking')
+      .map((b) => b.thinking ?? '')
+      .join('\n')
+      .trim();
     const toolCalls: ToolCall[] = blocks
       .filter((b) => b.type === 'tool_use')
       .map((b) => ({ id: b.id, name: b.name, arguments: JSON.stringify(b.input ?? {}) }));
@@ -70,6 +82,7 @@ export class AnthropicProvider implements ModelProvider {
         completionTokens: json.usage?.output_tokens ?? estimateTokens(text),
       },
       finishReason: toolCalls.length > 0 ? 'tool_calls' : 'stop',
+      reasoning: reasoning || undefined,
     };
   }
 }
