@@ -14,6 +14,7 @@ const S = {
   scrollTopFor: null,
   expanded: new Set(),
   connected: false,
+  memory: null,
   loaded: false,
 };
 
@@ -472,7 +473,13 @@ function renderInspector() {
 
     <div class="ins-block">
       <div class="ins-title">长期记忆</div>
-      <div id="memList" class="empty-hint">加载中…</div>
+      <div id="memList" class="${S.memory === null || S.memory.length ? '' : 'empty-hint'}">${
+        S.memory === null
+          ? '加载中…'
+          : S.memory.length
+            ? S.memory.slice(-6).map((f) => `<div class="mem-item">${esc(f)}</div>`).join('')
+            : '还没有记忆。任务结论确认后可以手动写入一条。'
+      }</div>
     </div>
   `;
 
@@ -506,18 +513,14 @@ function workerName(id) {
 
 let memoryLoaded = 0;
 async function loadMemory() {
-  if (Date.now() - memoryLoaded < 5000) return;
+  if (S.memory !== null && Date.now() - memoryLoaded < 15_000) return;
   try {
     const { facts } = await api('/api/memory');
     memoryLoaded = Date.now();
-    const node = document.getElementById('memList');
-    if (!node) return;
-    node.className = facts.length ? '' : 'empty-hint';
-    node.innerHTML = facts.length
-      ? facts.slice(-6).map((f) => `<div class="mem-item">${esc(f)}</div>`).join('')
-      : '还没有记忆。任务结论确认后可以手动写入一条。';
+    S.memory = facts;
+    schedule();
   } catch {
-    /* 忽略 */
+    S.memory = [];
   }
 }
 
