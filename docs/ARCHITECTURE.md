@@ -33,6 +33,7 @@
 | `worker.updated` | 执行体心跳与占用 |
 | `trace.appended` | 执行轨迹（思考、工具调用、结果、审批） |
 | `approval.created` / `approval.updated` | 审批生命周期 |
+| `task.feedback` | 人对结论的投票（`up` / `down`），投影到 `task.feedback` |
 | `trigger.created` / `trigger.updated` | 调度器触发器 |
 | `snapshot` | 压缩后的基线 |
 
@@ -200,3 +201,56 @@ orch.use(new MySink());
 - **shell 工具不是真沙箱**：只有路径白名单 + Policy，没有命名空间隔离。生产环境必须换容器。
 - **worker 池是进程内的**：`concurrency` 调大只是多开 Promise，CPU 密集任务仍会互相拖慢。
 - **mock provider 的脚本是写死的**：它只证明链路通，不代表模型能力，别拿它评估效果。
+
+---
+
+## 九、人在回路：工作台里的终端与文件编辑器也过 Policy
+
+工作台右栏的「终端」和「Artifacts 编辑」不是另一个后门。`Orchestrator.terminal()` 和
+`Orchestrator.writeWorkspaceFile()` 走的是和 Worker 完全相同的闸口：
+
+```
+人输入命令 / 保存文件
+   └─ gate(action, risk)      ← 同一份 Policy：绝对拒绝清单 + 四档自主性
+        ├─ allow → runHuman() 立即执行
+        ├─ ask   → pendingHuman 表里挂一张审批卡，批准后才执行
+        └─ deny  → 直接拒，并把原因写进轨迹
+   └─ 执行结果写 trace.appended，workerId = 'human'
+```
+
+三点含义：
+
+1. **人和 Agent 的动作在同一条时间线上**，回放时能看出「这行命令是人敲的」。
+2. **绝对拒绝清单对人也生效**，`sudo`、越界写入在终端里同样被拦。
+3. `pendingHuman` 与 Worker 的审批是两张表，`approve()` 先查 human 再查任务，避免 id 冲突。
+
+另外两个和等待相关的细节：Worker 等待审批期间有 15s 心跳（否则 Watchdog 会把「正在等人类」
+误判成卡死而取消任务）；`rerun()` 会换一个 `threadKey`，否则新任务会被去重逻辑合并回旧任务。
+
+---
+
+## 十、上下文、思考与 Research
+
+- **上下文压缩**：`foldedCount(messages, keepTail=14)` 算出被折叠的消息数；Worker 在折叠量
+  增加时写一条标题为「上下文压缩」的系统轨迹，界面上的压缩次数由它统计。
+- **扩展思考**：`ModelProvider.supportsThinking` 为真时走原生 `thinking` 参数（Anthropic），
+  推理内容落成标题「推理」的可展开轨迹；否则退化为提示词里的「推理要求」段，并在界面上
+  标注「提示词」而不是「原生」，不假装原生。
+- **Research**：`web.fetch` 是常驻只读工具——仅 http/https、拒绝私网/回环/链路本地/CGNAT、
+  15s 超时、只取文本。开关打开时在系统提示词里追加一段要求先查证再下结论。
+- **附件**：先落 `dataDir/attachments`，任务开始时复制进 `workspaces/<taskId>/attachments/`，
+  系统提示词里列出文件名，Worker 用 `fs.read` 读取。文件名做 basename 清洗，防目录穿越。
+
+---
+
+## 十一、工作台
+
+`web/` 是无框架三栏布局：左栏（会话 / Projects / 模型 / 设置）、中央对话画布、右栏按需面板
+（Artifacts 预览与编辑 / 详情 / 终端 / 日志）。设计取向是「阅读优先」：暖色画布、衬线标题、
+消息用段落块而不是大气泡，强调色只给主动作按钮。
+
+Projects 不另建持久化模型，直接从 `origin.threadKey` 派生：
+`gh:owner/repo:issue:12` → `owner/repo`，`web:` / `http:` → 网页，`cli:` → 终端，
+`feishu:` → 飞书，`cron:` → 定时。点击即过滤会话列表。
+
+「详细 / 摘要」是纯前端过滤：摘要只保留对话、结论和审批，其余步骤折叠。
