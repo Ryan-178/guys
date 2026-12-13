@@ -1,0 +1,88 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="light">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Guys · 多任务自主体</title>
+    <meta name="description" content="Guys — 常驻、跨平台、多任务并行的 Super Agent 工作台" />
+    <link rel="stylesheet" href="/styles.css" />
+    <link rel="icon" href="data:image/svg+xml,<svg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'><rect width='32' height='32' rx='8' fill='%23C96442'/><circle cx='16' cy='16' r='6' fill='%23FAF9F5'/></svg>" />
+  </head>
+  <body>
+    <div class="app" id="app">
+      <!-- ------------------------------------------------ 左：任务 -->
+      <aside class="sidebar">
+        <div class="brand">
+          <div class="mark"></div>
+          <div class="brand-text">
+            <strong>Guys</strong>
+            <span>persistent agents</span>
+          </div>
+          <button class="icon-btn" id="themeToggle" title="切换主题">◐</button>
+        </div>
+
+        <button class="new-task" id="newTask">
+          <span class="plus">+</span> 新任务
+          <kbd>⌘K</kbd>
+        </button>
+
+        <div class="list-block">
+          <div class="list-label"><span>进行中</span><span class="badge" id="activeCount">0</span></div>
+          <div class="task-list" id="activeList"></div>
+        </div>
+
+        <div class="list-block grow">
+          <div class="list-label"><span>已归档</span><span class="badge ghost" id="doneCount">0</span></div>
+          <div class="task-list" id="doneList"></div>
+        </div>
+
+        <div class="side-foot">
+          <div class="conn"><i id="connDot"></i><span id="connText">连接中…</span></div>
+          <label class="autonomy">
+            <span>自主性</span>
+            <select id="autonomy">
+              <option value="observe">只观察</option>
+              <option value="supervised">每次确认</option>
+              <option value="autonomous" selected>自主（默认）</option>
+              <option value="yolo">全自动</option>
+            </select>
+          </label>
+        </div>
+      </aside>
+
+      <!-- ------------------------------------------------ 中：线程 -->
+      <main class="main">
+        <header class="topbar">
+          <div class="crumb">
+            <span class="crumb-dim" id="crumbChannel">工作台</span>
+            <span class="crumb-sep">/</span>
+            <span id="crumbTitle">所有任务</span>
+          </div>
+          <div class="top-right">
+            <div class="pill" id="pillModel">—</div>
+            <div class="pill" id="pillStats">—</div>
+          </div>
+        </header>
+
+        <div class="thread" id="thread"></div>
+
+        <div class="composer-wrap">
+          <div class="composer" id="composer">
+            <textarea id="input" rows="1" placeholder="交给 Guys 一件事…"></textarea>
+            <button class="send" id="send" title="发送">↑</button>
+          </div>
+          <div class="composer-hint">
+            <span>⏎ 发送</span><span>⇧⏎ 换行</span><span>⌘K 新任务</span>
+            <span class="spacer"></span>
+            <span id="hintAutonomy">高风险动作会先来问你</span>
+          </div>
+        </div>
+      </main>
+
+      <!-- ------------------------------------------------ 右：检视 -->
+      <aside class="inspector" id="inspector"></aside>
+    </div>
+
+    <script src="/app.js"></script>
+  </body>
+</html>
