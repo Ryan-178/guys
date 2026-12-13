@@ -1,0 +1,39 @@
+{
+  "name": "guys",
+  "version": "0.1.0",
+  "description": "Guys — a persistent, cross-platform, multi-task Super Agent runtime. Router + Workers.",
+  "type": "module",
+  "license": "MIT",
+  "engines": {
+    "node": ">=20"
+  },
+  "bin": {
+    "guys": "./dist/index.js"
+  },
+  "files": [
+    "dist",
+    "web",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "start": "tsx src/index.ts serve",
+    "dev": "tsx watch src/index.ts serve",
+    "chat": "tsx src/index.ts chat",
+    "demo": "tsx src/index.ts demo",
+    "build": "tsup",
+    "typecheck": "tsc --noEmit",
+    "test": "tsx --test test/*.test.ts"
+  },
+  "dependencies": {
+    "express": "^4.21.2",
+    "zod": "^3.24.1"
+  },
+  "devDependencies": {
+    "@types/express": "^4.17.21",
+    "@types/node": "^22.10.5",
+    "tsup": "^8.3.5",
+    "tsx": "^4.19.2",
+    "typescript": "^5.7.2"
+  }
+}

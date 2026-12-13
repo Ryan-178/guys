@@ -1,0 +1,9 @@
+node_modules/
+dist/
+.guys/
+.env
+*.log
+.DS_Store
+coverage/
+pnpm-lock.yaml
+pnpm-workspace.yaml
