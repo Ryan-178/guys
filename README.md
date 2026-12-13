@@ -160,15 +160,25 @@ export FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 
 | 方法 | 路径 | 说明 |
 | --- | --- | --- |
-| `GET` | `/api/status` | 汇总状态（任务数、worker、审批数、模型） |
+| `GET` | `/api/status` | 汇总状态（任务数、worker、审批数、模型、思考/Research 开关） |
 | `GET` | `/api/tasks` | 任务列表，`?state=running` 可过滤 |
 | `GET` | `/api/tasks/:id` | 单任务 + 完整轨迹 + 审批记录 |
-| `POST` | `/api/tasks` | `{text, channel?, threadKey?}` 投递一件事 |
+| `POST` | `/api/tasks` | `{text, channel?, threadKey?, attachments?:[id]}` 投递一件事 |
 | `POST` | `/api/tasks/:id/cancel` | 取消 |
 | `POST` | `/api/tasks/:id/retry` | 重试失败任务 |
+| `POST` | `/api/tasks/:id/rerun` | 用同样目标重开一个新任务（新线程，不会被合并） |
+| `POST` | `/api/tasks/:id/feedback` | `{vote:'up'\|'down'}` 对结论的反馈 |
+| `POST` | `/api/tasks/:id/terminal` | `{command}` 在任务工作区执行命令（走同一套策略闸口） |
+| `POST` | `/api/attachments` | `{name, content, encoding}` 上传附件，任务开始时复制进工作区 |
+| `GET` | `/api/tasks/:id/files` | 任务工作区文件树（Artifacts 面板） |
+| `GET` | `/api/files` | `?taskId=&path=&raw=1` 读文件内容 / 预览 |
+| `PUT` | `/api/files` | `{taskId, path, content}` 写文件（同样过策略） |
+| `GET` / `POST` | `/api/models` / `/api/model` | 可选模型 / 切换模型（没有 Key 直接拒绝，不静默降级） |
+| `GET` / `POST` | `/api/flags` | 扩展思考、Research 开关 |
+| `GET` | `/api/journal` | `?limit=` 原始事件日志尾部 |
 | `POST` | `/api/approvals/:id` | `{action:'approve'\|'reject', note?}` |
 | `POST` | `/api/autonomy` | `{mode:'observe'\|'supervised'\|'autonomous'\|'yolo'}` |
-| `GET` | `/api/events` | SSE：`snapshot` / `change` / `token` / `message` |
+| `GET` | `/api/events` | SSE：`snapshot` / `change` / `token` / `message` / `journal` |
 | `POST` | `/api/hooks/github` | GitHub webhook |
 | `POST` | `/api/hooks/feishu` | 飞书事件订阅 |
 
@@ -185,7 +195,9 @@ export FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 | `GUYS_AUTONOMY` | `autonomous` | 见上表 |
 | `GUYS_CONCURRENCY` | `4` | 同时跑几个 worker |
 | `GUYS_PORT` | `4310` | 工作台端口 |
-| `GUYS_DATA_DIR` | `.guys` | 日志、工作区、记忆的落点 |
+| `GUYS_DATA_DIR` | `.guys` | 日志、工作区、附件、记忆的落点 |
+| `GUYS_THINKING` | `0` | `1` = 默认打开扩展思考（Anthropic 走原生 reasoning，其余走提示词模式） |
+| `GUYS_RESEARCH` | `0` | `1` = 默认打开 Research（允许并鼓励先 `web.fetch` 查证） |
 | `GITHUB_TOKEN` / `GITHUB_REPO` | — | 开启 GitHub 读写与回写 |
 | `FEISHU_WEBHOOK_URL` | — | 飞书群机器人回写 |
 
@@ -199,10 +211,15 @@ export FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 - ✅ 事件日志 + 崩溃恢复 + 孤儿任务重排
 - ✅ Policy 四档自主性 + 绝对拒绝清单 + 人工审批闸口
 - ✅ cron 调度、GitHub issue 轮询、GitHub/飞书 webhook 接入
-- ✅ 三种 provider（DeepSeek / Claude / 零依赖 mock）
-- ✅ 工具：文件读写/搜索、shell、git 全套、GitHub PR/issue/comment
-- ✅ 三栏工作台（SSE 实时轨迹、行内审批卡、执行体面板、暗色模式）
-- ✅ 31 个测试覆盖四档策略、强推/越界拦截、日志回放、cron 语义、端到端审批与取消链路
+- ✅ 三种 provider（DeepSeek / Claude / 零依赖 mock），运行期可切换，没有 Key 直接拒绝
+- ✅ 工具：文件读写/搜索、shell、git 全套、GitHub PR/issue/comment、`web.fetch`（拒绝私网地址）
+- ✅ 扩展思考（Anthropic 原生 reasoning，其余提示词模式）+ Research 模式
+- ✅ 附件：网页上传 → 落盘 → 任务开始时复制进任务工作区，执行体可读
+- ✅ Claude 风格工作台：暖奶油画布 + 衬线标题 + 段落块消息；左栏会话/Projects/模型/设置，
+  中央对话流（详细/摘要视图、上下文用量条、流式输出、消息动作、重新生成/编辑/反馈），
+  右栏按需开关（Artifacts 预览与文件编辑 / 详情 / 内置终端 / 事件日志），深色模式
+- ✅ 41 个测试覆盖四档策略、强推/越界拦截、日志回放、cron 语义、端到端审批与取消链路，
+  以及新能力：web.fetch 私网拦截、反馈投影、附件进工作区、重跑、终端与文件编辑的策略闸口
 
 **还没做的**（诚实清单，见 [docs/ROADMAP.md](docs/ROADMAP.md)）：
 
@@ -221,8 +238,8 @@ export FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 
 ```bash
 pnpm typecheck     # tsc --noEmit
-pnpm test          # node:test，31 个用例
-pnpm build         # tsup → dist/index.js（98 KB）
+pnpm test          # node:test，41 个用例
+pnpm build         # tsup → dist/index.js（约 122 KB）
 ```
 
 代码结构：
@@ -232,12 +249,12 @@ src/
   kernel/      journal / store / config / util      （没有业务，只有事实）
   agent/       router / worker / policy / context   （决策与执行）
   providers/   deepseek / anthropic / mock
-  tools/       fs / shell / git / github
+  tools/       fs / shell / git / github / web
   runtime/     scheduler / watchdog / workspace
   channels/    web / cli / github / feishu
   server/      express + SSE + 静态工作台
-web/           三栏工作台（无框架）
-test/          31 个用例
+web/           Claude 风格工作台（无框架）
+test/          41 个用例
 ```
 
 设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。

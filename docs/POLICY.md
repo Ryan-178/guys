@@ -97,6 +97,20 @@ Worker 想写文件
 - **超时 = 拒绝**。30 分钟无人处理，Watchdog 自动拒绝并留痕，任务不会永久挂起。
 - **审批卡上有原文**。`action.summary` 是「写入文件：src/a.ts」这种人类可读的句子，不是 `{"path": ...}`。
 
+### 人在工作台里做的动作，同样过这道闸
+
+右栏的「内置终端」和「Artifacts 文件保存」不是后门：`Orchestrator.terminal()` 与
+`Orchestrator.writeWorkspaceFile()` 走同一个 `gate()`。
+
+| 场景 | 结果 |
+| --- | --- |
+| `autonomous` 下执行 `ls` | 直接执行，结果写轨迹（`workerId: 'human'`） |
+| `supervised` 下执行 `echo hi` | 出一张审批卡，批准后才执行 |
+| 任何档位下执行 `sudo ...` / 写工作区外 | 直接拒绝 |
+| `observe` 下写文件 | 直接拒绝（observe 只读） |
+
+这样人和 Agent 的动作在同一条时间线上，回放时能分清哪一步是谁做的；绝对拒绝清单对人也生效。
+
 ---
 
 ## 六、怎么调
