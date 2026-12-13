@@ -11,10 +11,12 @@ import type { Store } from '../kernel/store.js';
 import type { ToolRegistry } from '../tools/registry.js';
 import type { ModelProvider } from '../types.js';
 import { Policy, summarizeAction } from './policy.js';
-import { compactMessages, workerSystemPrompt, workerUserPrompt } from './context.js';
+import { compactMessages, foldedCount, workerSystemPrompt, workerUserPrompt } from './context.js';
 import { prepareWorkspace } from '../runtime/workspace.js';
 import { id, log, now, safeJson, truncate, estimateTokens, COLORS } from '../kernel/util.js';
 import type { ChatMessage } from '../types.js';
+import { copyFile, mkdir } from 'node:fs/promises';
+import { basename, resolve } from 'node:path';
 
 export interface WorkerDeps {
   store: Store;
@@ -25,6 +27,8 @@ export interface WorkerDeps {
   /** 流式 token 回调，给 SSE 用 */
   onStream?: (taskId: string, delta: string) => void;
   onFinished: (task: Task) => void;
+  /** 运行期开关（扩展思考 / Research），由 Orchestrator 提供，可热切换 */
+  flags?: () => { thinking: boolean; research: boolean };
 }
 
 interface Waiter {
@@ -81,8 +85,20 @@ export class Worker {
     this.patchWorker({ state: 'busy', taskId: task.id, startedAt, step: 0, tokens: 0, heartbeatAt: startedAt });
 
     const workspace = await prepareWorkspace(this.deps.dataDir, task);
+    const flags = this.deps.flags?.() ?? { thinking: false, research: false };
+    const attachmentNames = await stageAttachments(task, workspace);
+    const nativeThinking = this.deps.provider.supportsThinking === true;
+
     const messages: ChatMessage[] = [
-      { role: 'system', content: workerSystemPrompt(task, workspace) },
+      {
+        role: 'system',
+        content: workerSystemPrompt(task, workspace, {
+          research: flags.research,
+          // provider 原生支持时不要再用提示词逼它「先写理由」，避免两套机制打架
+          thinking: flags.thinking && !nativeThinking,
+          attachments: attachmentNames,
+        }),
+      },
       { role: 'user', content: workerUserPrompt(task) },
     ];
 
@@ -91,6 +107,7 @@ export class Worker {
     let finalText = '';
     let failure: string | undefined;
     let completed = false;
+    let lastFolded = 0;
 
     log(this.name, `▶ ${task.title}`, COLORS.cyan);
 
@@ -110,16 +127,28 @@ export class Worker {
         this.patchWorker({ step: steps, heartbeatAt: now() });
         this.trace(task, 'agent.thinking', `第 ${steps} 步`, '');
 
+        // 上下文压缩：只在折叠量真的变大时留一条痕，避免每步刷屏
+        const folded = foldedCount(messages);
+        if (folded > lastFolded) {
+          this.trace(task, 'system', '上下文压缩', `已折叠 ${folded} 条中间步骤，保留任务定义与最近动作。`);
+          lastFolded = folded;
+        }
+
         const res = await this.deps.provider.chat({
           messages: compactMessages(messages),
           tools: this.deps.tools.schemas(),
           signal: this.abort.signal,
           onToken: (delta) => this.deps.onStream?.(task.id, delta),
+          thinking: flags.thinking,
         });
 
         tokens += res.usage.promptTokens + res.usage.completionTokens;
         this.patchWorker({ tokens, heartbeatAt: now() });
         messages.push(res.message);
+
+        if (res.reasoning) {
+          this.trace(task, 'agent.thinking', '推理', truncate(res.reasoning, 4000));
+        }
 
         if (res.message.content.trim()) {
           this.trace(task, 'agent.message', '思考', truncate(res.message.content, 4000));
@@ -265,11 +294,20 @@ export class Worker {
     this.patchTask(task.id, { state: 'waiting_approval' });
 
     return new Promise<boolean>((resolve) => {
-      this.waiters.set(approval.id, { resolve });
+      // 等人审批期间必须继续心跳：否则看门狗会把「正在等人类」误判成「卡死」
+      const beat = setInterval(() => this.patchWorker({ heartbeatAt: now() }), 15_000);
+      beat.unref?.();
+
+      const done = (ok: boolean) => {
+        clearInterval(beat);
+        resolve(ok);
+      };
+
+      this.waiters.set(approval.id, { resolve: done });
       this.abort!.signal.addEventListener(
         'abort',
         () => {
-          if (this.waiters.delete(approval.id)) resolve(false);
+          if (this.waiters.delete(approval.id)) done(false);
         },
         { once: true },
       );
@@ -350,6 +388,30 @@ class AbortedError extends Error {
     super('aborted');
     this.name = 'AbortedError';
   }
+}
+
+/**
+ * 把随任务投递的附件复制进任务工作区。
+ * 复制而不是软链：工作区可能被归档、清理，软链会变成死链。
+ */
+async function stageAttachments(task: Task, workspace: string): Promise<string[]> {
+  const list = task.attachments ?? [];
+  if (list.length === 0) return [];
+
+  const dir = resolve(workspace, 'attachments');
+  await mkdir(dir, { recursive: true });
+
+  const names: string[] = [];
+  for (const att of list) {
+    const safe = basename(att.name).replace(/[^\w.\-一-龥]+/g, '_') || 'attachment';
+    try {
+      await copyFile(att.ref, resolve(dir, safe));
+      names.push(safe);
+    } catch (err) {
+      log('worker', `附件复制失败 ${att.name}：${(err as Error).message}`, COLORS.yellow);
+    }
+  }
+  return names;
 }
 
 /** 日志里不留完整密钥/长文本 */

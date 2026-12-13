@@ -2,6 +2,7 @@ import type {
   ChannelKind,
   InboundEvent,
   Task,
+  TaskAttachment,
   ToolSchema,
 } from '../types.js';
 import type { Store } from '../kernel/store.js';
@@ -74,6 +75,11 @@ export class Router {
 
   constructor(private readonly deps: RouterDeps) {}
 
+  /** 热切换模型：Orchestrator 换 provider 时同步过来 */
+  setProvider(provider: ModelProvider): void {
+    this.deps.provider = provider;
+  }
+
   /* ------------------------------------------------------------ */
   /* 入口                                                          */
   /* ------------------------------------------------------------ */
@@ -103,6 +109,7 @@ export class Router {
     const plan = await this.plan(event);
 
     // 3) 落库
+    const attachments = (event.meta?.attachments as TaskAttachment[] | undefined) ?? [];
     const created: Task[] = [];
     plan.tasks.forEach((p, index) => {
       const task: Task = {
@@ -123,6 +130,7 @@ export class Router {
         budget: { ...this.deps.config.defaultBudget },
         usage: { steps: 0, tokens: 0 },
         tags: [],
+        attachments: attachments.length ? attachments : undefined,
         createdAt: now(),
         updatedAt: now(),
       };
