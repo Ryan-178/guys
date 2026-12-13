@@ -202,7 +202,7 @@ export FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 - ✅ 三种 provider（DeepSeek / Claude / 零依赖 mock）
 - ✅ 工具：文件读写/搜索、shell、git 全套、GitHub PR/issue/comment
 - ✅ 三栏工作台（SSE 实时轨迹、行内审批卡、执行体面板、暗色模式）
-- ✅ 16 个测试覆盖策略、日志回放、cron、端到端审批链路
+- ✅ 31 个测试覆盖四档策略、强推/越界拦截、日志回放、cron 语义、端到端审批与取消链路
 
 **还没做的**（诚实清单，见 [docs/ROADMAP.md](docs/ROADMAP.md)）：
 
@@ -221,8 +221,8 @@ export FEISHU_WEBHOOK_URL=https://open.feishu.cn/open-apis/bot/v2/hook/xxx
 
 ```bash
 pnpm typecheck     # tsc --noEmit
-pnpm test          # node:test，16 个用例
-pnpm build         # tsup → dist/index.js（97 KB）
+pnpm test          # node:test，31 个用例
+pnpm build         # tsup → dist/index.js（98 KB）
 ```
 
 代码结构：
@@ -237,7 +237,7 @@ src/
   channels/    web / cli / github / feishu
   server/      express + SSE + 静态工作台
 web/           三栏工作台（无框架）
-test/          16 个用例
+test/          31 个用例
 ```
 
 设计说明见 [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md)。
