@@ -18,7 +18,6 @@ jobs:
         run: |
           curl -fsSL -o /tmp/guys-src.tar.gz "https://aka.doubaocdn.com/s/h5UH7fd392"
           tar -xzf /tmp/guys-src.tar.gz -C .
-          rm -f .github/workflows/sync-v17.yml
           git config user.name "Ryan-178"
           git config user.email "dev@guys.local"
           git add -A
