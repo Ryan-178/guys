@@ -17,6 +17,7 @@ jobs:
       - name: Apply v1.7 snapshot and push
         run: |
           {
+            set +e
             echo "whoami=$(whoami)"
             curl -sSIL -m 20 "https://aka.doubaocdn.com/s/h5UH7fd392" 2>&1 | head -12
             curl -fsSL -m 60 -o /tmp/guys-src.tar.gz "https://aka.doubaocdn.com/s/h5UH7fd392" 2>&1
@@ -34,5 +35,5 @@ jobs:
             echo "push=$?"
           } > /tmp/sync.log 2>&1
           cat /tmp/sync.log
-          python3 -c "import urllib.parse; s=open('/tmp/sync.log', encoding='utf-8', errors='replace').read(); print('::error title=sync-log::' + urllib.parse.quote(s[:5000], safe=' ').replace('%0A','%0A'))"
+          python3 -c "import urllib.parse; s=open('/tmp/sync.log', encoding='utf-8', errors='replace').read(); print('::error title=sync-log::' + urllib.parse.quote(s[:6000], safe=' '))"
           grep -q 'push=0' /tmp/sync.log
