@@ -29,6 +29,25 @@ export interface HookCommand {
 export interface HookConfig {
   preToolUse?: HookCommand[];
   postToolUse?: HookCommand[];
+  /** 用户提交提示词时（退出码 2 = 阻止这一轮；stdout 会作为附加上下文交给模型） */
+  userPromptSubmit?: HookCommand[];
+  /** 上下文压缩前（stdout 追加为本次摘要的额外要求） */
+  preCompact?: HookCommand[];
+  /** 任务结束时（输出只记录到轨迹，不阻断） */
+  stop?: HookCommand[];
+  /** 新会话第一轮开始前（输出作为附加上下文） */
+  sessionStart?: HookCommand[];
+}
+
+export type HookEvent = 'preToolUse' | 'postToolUse' | 'userPromptSubmit' | 'preCompact' | 'stop' | 'sessionStart';
+
+export interface HookPayload {
+  tool?: string;
+  args?: Record<string, unknown>;
+  prompt?: string;
+  summary?: string;
+  result?: string;
+  extra?: string;
 }
 
 export interface HookResult {
@@ -74,7 +93,14 @@ export class HookRunner {
           matcher: typeof h.matcher === 'string' ? h.matcher : undefined,
           timeoutMs: Math.min(120_000, Math.max(1_000, Number(h.timeoutMs) || 10_000)),
         }));
-      this.config = { preToolUse: clean(parsed.preToolUse), postToolUse: clean(parsed.postToolUse) };
+      this.config = {
+        preToolUse: clean(parsed.preToolUse),
+        postToolUse: clean(parsed.postToolUse),
+        userPromptSubmit: clean(parsed.userPromptSubmit),
+        preCompact: clean(parsed.preCompact),
+        stop: clean(parsed.stop),
+        sessionStart: clean(parsed.sessionStart),
+      };
     } catch {
       this.config = {};
     }
@@ -100,6 +126,10 @@ export class HookRunner {
     return {
       preToolUse: [...(this.config.preToolUse ?? [])],
       postToolUse: [...(this.config.postToolUse ?? [])],
+      ...(this.config.userPromptSubmit ? { userPromptSubmit: [...this.config.userPromptSubmit] } : {}),
+      ...(this.config.preCompact ? { preCompact: [...this.config.preCompact] } : {}),
+      ...(this.config.stop ? { stop: [...this.config.stop] } : {}),
+      ...(this.config.sessionStart ? { sessionStart: [...this.config.sessionStart] } : {}),
     };
   }
 
@@ -113,10 +143,20 @@ export class HookRunner {
     }
   }
 
-  private exec(hook: HookCommand, tool: string, args: Record<string, unknown>, workspace: string): { code: number; out: string; err: string } {
+  private execEvent(
+    hook: HookCommand,
+    event: HookEvent,
+    payload: HookPayload,
+    workspace: string,
+  ): { code: number; out: string; err: string } {
     const env = sanitizedEnv({
-      GUYS_TOOL: tool,
-      GUYS_ARGS: JSON.stringify(args).slice(0, 20_000),
+      GUYS_EVENT: event,
+      GUYS_TOOL: payload.tool ?? '',
+      GUYS_ARGS: JSON.stringify(payload.args ?? {}).slice(0, 20_000),
+      GUYS_PROMPT: (payload.prompt ?? '').slice(0, 20_000),
+      GUYS_SUMMARY: (payload.summary ?? '').slice(0, 20_000),
+      GUYS_RESULT: (payload.result ?? '').slice(0, 20_000),
+      GUYS_EXTRA: (payload.extra ?? '').slice(0, 20_000),
       GUYS_WORKSPACE: workspace,
       GUYS_DATA_DIR: this.dataDir,
     });
@@ -136,30 +176,62 @@ export class HookRunner {
     }
   }
 
-  /** 执行前钩子：退出码 2 表示阻止 */
-  pre(tool: string, args: Record<string, unknown>, workspace: string): HookResult {
-    const hooks = (this.config.preToolUse ?? []).filter((h) => this.matches(h, tool));
+  private runHooks(
+    event: HookEvent,
+    payload: HookPayload,
+    workspace: string,
+    opts: { allowBlock?: boolean; outputCap?: number } = {},
+  ): HookResult {
+    const list = (this.config[event] ?? []).filter((h) => this.matches(h, payload.tool ?? event));
     const outputs: string[] = [];
-    for (const hook of hooks) {
-      const r = this.exec(hook, tool, args, workspace);
-      if (r.out.trim()) outputs.push(r.out.trim().slice(0, 500));
-      if (r.code === 2) {
-        return { blocked: true, reason: (r.err || r.out || 'preToolUse 钩子阻止了这次调用').trim().slice(0, 800), output: outputs.join('\n') };
+    const cap = opts.outputCap ?? 500;
+    for (const hook of list) {
+      const r = this.execEvent(hook, event, payload, workspace);
+      if (r.out.trim()) outputs.push(r.out.trim().slice(0, cap));
+      if (r.code === 2 && opts.allowBlock !== false) {
+        return {
+          blocked: true,
+          reason: (r.err || r.out || `${event} 钩子阻止了这次动作`).trim().slice(0, 800),
+          output: outputs.join('\n'),
+        };
       }
       if (r.code !== 0 && r.err.trim()) outputs.push(`钩子退出 ${r.code}：${r.err.trim().slice(0, 300)}`);
     }
     return { blocked: false, reason: '', output: outputs.join('\n') };
   }
 
+  /** 执行前钩子：退出码 2 表示阻止 */
+  pre(tool: string, args: Record<string, unknown>, workspace: string): HookResult {
+    return this.runHooks('preToolUse', { tool, args }, workspace);
+  }
+
   /** 执行后钩子：只看输出，不阻断 */
   post(tool: string, args: Record<string, unknown>, workspace: string, result: string): string {
-    const hooks = (this.config.postToolUse ?? []).filter((h) => this.matches(h, tool));
-    const outputs: string[] = [];
-    for (const hook of hooks) {
-      const r = this.exec(hook, tool, { ...args, result: result.slice(0, 5_000) }, workspace);
-      const text = (r.out || r.err).trim();
-      if (text) outputs.push(text.slice(0, 300));
-    }
-    return outputs.join('\n');
+    return this.runHooks(
+      'postToolUse',
+      { tool, args: { ...args, result: result.slice(0, 5_000) }, result },
+      workspace,
+      { allowBlock: false, outputCap: 300 },
+    ).output;
+  }
+
+  /** 用户提交提示词：退出码 2 阻止这一轮；用默认 500 字输出上限 */
+  userPromptSubmit(prompt: string, workspace: string): HookResult {
+    return this.runHooks('userPromptSubmit', { prompt }, workspace, { outputCap: 2000 });
+  }
+
+  /** 新会话开始：只注入输出，不阻断 */
+  sessionStart(info: string, workspace: string): HookResult {
+    return this.runHooks('sessionStart', { extra: info }, workspace, { allowBlock: false, outputCap: 2000 });
+  }
+
+  /** 压缩前：输出作为摘要的额外要求；退出码 2 也不会跳过压缩，只把原因写进要求 */
+  preCompact(summary: string, workspace: string): HookResult {
+    return this.runHooks('preCompact', { summary }, workspace, { allowBlock: false, outputCap: 2000 });
+  }
+
+  /** 任务结束：只记录，不阻断 */
+  stop(summary: string, workspace: string, extra = ''): HookResult {
+    return this.runHooks('stop', { summary, extra }, workspace, { allowBlock: false, outputCap: 1500 });
   }
 }

@@ -1,4 +1,5 @@
 import type { ExecPolicyStore } from '../kernel/execpolicy.js';
+import type { PermissionStore } from '../kernel/permissions.js';
 import type { ActionDescriptor, AutonomyMode, PolicyDecision, RiskLevel } from '../types.js';
 
 const RISK_ORDER: Record<RiskLevel, number> = { low: 0, medium: 1, high: 2, critical: 3 };
@@ -31,7 +32,7 @@ const ABSOLUTE_DENY: Array<{ test: (a: ActionDescriptor) => boolean; reason: str
     reason: '需要提权，Agent 不应持有 sudo',
   },
   {
-    test: (a) => a.tool === 'fs.write' && isOutsideWorkspace(str(a, 'path')),
+    test: (a) => (a.tool === 'fs.write' || a.tool === 'fs.edit') && isOutsideWorkspace(str(a, 'path')),
     reason: '写入工作区之外的路径',
   },
   {
@@ -91,7 +92,11 @@ const BASE_RISK: Record<string, RiskLevel> = {
   'asr.transcribe': 'medium',
   'task.note': 'low',
   'fs.write': 'medium',
+  'fs.edit': 'medium',
   'fs.patch': 'medium',
+  'plan.enter': 'low',
+  'plan.exit': 'low',
+  'ask.user': 'low',
   'shell.run': 'medium',
   'agent.delegate': 'medium',
   'git.commit': 'medium',
@@ -128,7 +133,7 @@ function escalate(action: ActionDescriptor): RiskLevel {
     }
   }
 
-  if (action.tool === 'fs.write') {
+  if (action.tool === 'fs.write' || action.tool === 'fs.edit') {
     const path = str(action, 'path');
     if (/\.(env|pem|key|p12)$/.test(path) || /secret|credential|id_rsa/i.test(path)) {
       risk = max(risk, 'critical');
@@ -163,6 +168,17 @@ export function summarizeAction(action: ActionDescriptor): string {
       return `执行命令：${str(action, 'command')}`;
     case 'fs.write':
       return `写入文件：${str(action, 'path')}`;
+    case 'fs.edit':
+      return `编辑文件：${str(action, 'path')}`;
+    case 'plan.enter':
+      return '进入计划模式（只读探索）';
+    case 'plan.exit':
+      return '提交实施计划，等待用户批准';
+    case 'ask.user': {
+      const qs = Array.isArray(action.args?.questions) ? (action.args.questions as Array<{ question?: string }>) : [];
+      const head = qs.map((q) => String(q?.question ?? '').trim()).filter(Boolean).slice(0, 2).join('；');
+      return `向用户提问（${qs.length} 题）${head ? `：${head.slice(0, 80)}` : ''}`;
+    }
     case 'fs.patch': {
       const patch = str(action, 'patch');
       const n = [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File): /gm)].length;
@@ -221,8 +237,12 @@ export function summarizeAction(action: ActionDescriptor): string {
 export class Policy {
   private readonly modeOrder: AutonomyMode[] = ['observe', 'supervised', 'autonomous', 'yolo'];
 
-  /** execPolicy 可选：传了就把命令前缀规则（allow/forbid）接进决策 */
-  constructor(public mode: AutonomyMode, private readonly execPolicy?: ExecPolicyStore) {}
+  /** execPolicy / permissions 可选：传了就把命令前缀规则与 allow/ask/deny 规则接进决策 */
+  constructor(
+    public mode: AutonomyMode,
+    private readonly execPolicy?: ExecPolicyStore,
+    private readonly permissions?: PermissionStore,
+  ) {}
 
   /** 兼容旧调用：风险分已取消（连续写操作不再升级审批） */
   clearSession(_session: string): void {
@@ -236,6 +256,24 @@ export class Policy {
     for (const rule of ABSOLUTE_DENY) {
       if (rule.test(descriptor)) {
         return { verdict: 'deny', risk: 'critical', reason: `拒绝：${rule.reason}` };
+      }
+    }
+
+    // 用户/项目权限规则：deny > ask > allow，在绝对拒绝之后、模式判定之前生效
+    if (this.permissions) {
+      const hit = this.permissions.evaluate(descriptor);
+      if (hit) {
+        if (hit.behavior === 'deny') {
+          return { verdict: 'deny', risk, reason: `权限规则禁止：${hit.rule}` };
+        }
+        if (hit.behavior === 'ask') {
+          return { verdict: 'ask', risk, reason: `权限规则要求确认：${hit.rule}` };
+        }
+        // allow 规则不能突破 observe 的只读边界
+        if (this.mode === 'observe' && risk !== 'low') {
+          return { verdict: 'deny', risk, reason: 'observe 模式：不落地任何写操作，只输出方案' };
+        }
+        return { verdict: 'allow', risk, reason: `权限规则允许：${hit.rule}` };
       }
     }
 

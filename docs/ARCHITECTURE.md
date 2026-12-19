@@ -797,3 +797,17 @@ MCP 接上以后，用户最容易卡在「它到底能干什么、参数怎么�
 - **密钥箱多层化**：`SecretBox` 升级为多层混合加密（每次封存使用随机材料，多层不同手段首尾嵌套、逐层校验），接口与落盘格式版本随之升级；`open()` 仍兼容旧版密文与明文读取，`needsUpgrade()` 让 `ConnectionStore` 在下次保存时自动重新封存。具体算法、派生方式与密文格式只在实现里，README / POLICY / ARCHITECTURE / 连接页统一只写「本机加密存储」，测试里有一条断言防止这些细节回流到文档。
 - **安装、更新与数据目录**：NSIS 增加 `Page directory` + 自定义 `DirText`（记住上次目录；静默 `/S` 更新沿用注册表 InstallDir）；桌面版数据目录改为 `app.getPath('userData')/guys-data`（`%APPDATA%\Guys\guys-data`），首次启动若新目录为空则从旧 exe 同级 `guys-data/` 复制迁移，卸载/换目录不动数据。`kernel/updater.ts` 的 `Updater` 检查 GitHub Release（或 `GUYS_UPDATE_URL` 自定义源，`parseRelease()` 两种格式都认），`pickAsset()` 按平台/架构挑选安装包，`download()` 流式落盘到 `<dataDir>/updates/` 并上报进度；Windows 下 `install()` 以 `/S` 拉起 NSIS 安装器（其 `.onInit` 结束旧进程、装完自启动），Linux AppImage 通过后台 shell 替换文件后重启，其它平台返回 `manual + file`。路由：`GET /api/update`、`POST /api/update/check|download|install`（安装成功后调用 `shutdownHandler`）；设置弹层新增「版本与更新」区（检查、进度条、下载、立即安装并重启 / 打开所在文件夹），菜单 `帮助 → 检查更新…` 调 `window.__guysCheckUpdate()`，启动后 3.5s 静默检查（12h 一次，发现新版本 toast 提示）。桌面 preload 新增 `showItemInFolder`（`ipcMain.handle('guys:show-item')`），`GUYS_VERSION` 由 `app.getVersion()` 注入，`/api/status` 带 `version` 与 `contextWindow`。
 - **测试（v19）**：续聊/共享工作区/历史/归档/永久删除/旧数据迁移；后台任务立即返回、通知一次性、停止与清理、工具权限隔离；连接内切模型与 `contextWindows`；Router 模型自主开集群（分工文件、共享工作区、汇总依赖）；密钥箱多层密文随机性、错误密钥拒绝、v1 兼容与自动升级、文档不泄露加密细节；更新器版本比较、资产挑选、从本地更新源检查并下载。
+
+
+## 四十五、v1.8：计划模式、权限规则、先读后写、分层压缩与生命周期钩子
+
+这一轮把 Coding Agent 的几项核心工作方式落进了后端与前端，全部为独立实现：
+
+- **权限规则**（`src/kernel/permissions.ts`）：规则文法是 `ToolName` 或 `ToolName(内容)`；`shell.run` 支持前缀/通配（如 `npm test *` 同时匹配 `npm test` 与 `npm test -- --watch`），`fs.*` 支持路径 glob（`**` 递归、`*` 单段）；合并用户级与项目级规则后按 `deny > ask > allow` 决策。`Policy.decide()` 在绝对拒绝清单之后、模式矩阵之前应用规则；`deriveAllowRule()` 从已批准动作推导克制的规则（命令取前 1~2 个词，文件取具体路径）。API 为 `GET/POST/DELETE /api/permissions`，审批接口支持 `remember: true`。
+- **计划模式**（`plan.enter` / `plan.exit` + Worker 状态机）：`PLAN_MODE_TOOLS` 白名单在工具暴露与执行两处同时生效；`plan.exit` 走统一的人工握手（Approval.action.tool = `plan.exit`），批准后在同一任务内恢复全部工具继续执行，驳回则把修改意见作为工具结果回给模型继续修订。`/plan <目标>` 由 Orchestrator 直接建单任务并置 `planMode`。
+- **向用户提问**（`ask.user`）：1~4 题、每题 2~4 选项、支持多选；同样复用人工握手，回答作为工具结果回传；前端提问卡把选项与自定义补充拼成结构化回答。
+- **先读后写 + `fs.edit`**：`ToolContext.fileState` 记录每个文件的 mtime/size/是否完整读取；`fs.read` 输出行号；`fs.write` 覆盖已有文件前要求 fresh full read；`fs.edit` 要求 `oldText` 唯一匹配（或 `replaceAll`）；外部改动会使读取状态失效。
+- **上下文压缩**（`src/agent/compact.ts`）：`microcompactMessages` 只折叠较早的长工具输出；阈值触发时 `compactMessagesWithModel` 用无工具调用生成七段式摘要并替换消息；会话级 `/compact` 写 `Conversation.summary / summaryThrough`，`conversationHistory` 只注入摘要与新轮次。预算仍以模型窗口为准。
+- **内置命令**（`src/kernel/builtin-commands.ts` + `Orchestrator.executeBuiltin`）：`/plan` `/compact` `/context` `/init` `/memory` `/rewind` `/permissions` `/help`；命令由 `/api/tasks` 入口先识别，内置命令结果直接返回 `notice`，不创建任务（`/plan`、`/init` 除外）。
+- **Hooks 生命周期**（`src/kernel/hooks.ts`）：新增 `userPromptSubmit`（退出码 2 阻止本轮，stdout 作为补充上下文）、`sessionStart`、`preCompact`、`stop`，环境变量补充 `GUYS_EVENT / GUYS_PROMPT / GUYS_SUMMARY / GUYS_RESULT / GUYS_EXTRA`。
+- **系统提示与探索子代理**（`src/agent/context.ts`、`src/agent/subagent.ts`）：环境快照、多级项目指令、记忆、计划模式段落；`explore` 子代理硬只读（点名写工具也不放行），结论要求带路径/行号证据。

@@ -1,5 +1,5 @@
 import { ToolRegistry } from './registry.js';
-import { listTool, readTool, searchTool, writeTool } from './fs.js';
+import { editTool, listTool, readTool, searchTool, writeTool } from './fs.js';
 import { createShellTool } from './shell.js';
 import { createBackgroundTools } from './background.js';
 import { gitBranchTool, gitCommitTool, gitDiffTool, gitPushTool, gitStatusTool } from './git.js';
@@ -8,6 +8,7 @@ import { createWebFetchTool, webFetchTool } from './web.js';
 import { createSearchTool, type SearchConfig } from './search.js';
 import { createTodoTool } from './todo.js';
 import { patchTool } from './patch.js';
+import { askUserTool, planEnterTool, planExitTool } from './interactive.js';
 
 export { exec } from './shell.js';
 export { ToolRegistry, argNumber, argString } from './registry.js';
@@ -33,7 +34,11 @@ export function createDefaultTools(opts: DefaultToolOptions = {}): ToolRegistry 
     .register(listTool)
     .register(searchTool)
     .register(writeTool)
+    .register(editTool)
     .register(patchTool)
+    .register(planEnterTool)
+    .register(planExitTool)
+    .register(askUserTool)
     .register(createShellTool(opts.sandbox, opts.background))
     .register(webFetchTool)
     .register(gitStatusTool)

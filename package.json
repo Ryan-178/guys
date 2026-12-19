@@ -1,6 +1,6 @@
 {
   "name": "guys",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Guys — a persistent, cross-platform Super Agent workbench: multi-model, agent clusters, voice input, long-term memory.",
   "type": "module",
   "license": "MIT",

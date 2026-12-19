@@ -1091,35 +1091,203 @@ function standaloneResult(t) {
   return el;
 }
 
+let noticeVeil = null;
+function showNotice(title, text) {
+  if (noticeVeil) noticeVeil.remove();
+  const veil = h('div', { class: 'dialog-veil' });
+  const close = () => {
+    veil.remove();
+    if (noticeVeil === veil) noticeVeil = null;
+  };
+  const dialog = h(
+    'div',
+    { class: 'dialog notice-dialog', role: 'dialog', 'aria-modal': 'true' },
+    h(
+      'div',
+      { class: 'dialog-head' },
+      h('h2', { text: title || '提示' }),
+      h('button', { class: 'btn', text: '×', title: '关闭', onclick: close }),
+    ),
+    h('div', { class: 'dialog-body notice-body' }, h('div', { class: 'prose', html: md(text || '') })),
+    h('div', { class: 'dialog-foot' }, h('button', { class: 'btn primary', text: '知道了', onclick: close })),
+  );
+  veil.append(dialog);
+  veil.addEventListener('click', (e) => {
+    if (e.target === veil) close();
+  });
+  document.body.append(veil);
+  noticeVeil = veil;
+}
+
+/** 计划审批 / 向用户提问 / 普通确认三种审批卡的统一渲染 */
+function buildApprovalCard(a, { pending = true, fallbackSummary = '', fallbackRisk = 'medium', fallbackReason = '' } = {}) {
+  const risk = a?.action?.risk ?? fallbackRisk;
+  const tool = a?.action?.tool ?? '';
+  const args = a?.action?.args ?? {};
+  const isPlan = tool === 'plan.exit';
+  const isAsk = tool === 'ask.user';
+  const card = h('div', { class: `approval${pending ? '' : ' is-resolved'}${isPlan ? ' approval-plan' : ''}${isAsk ? ' approval-ask' : ''}` });
+  let statusText = pending
+    ? isPlan
+      ? '请审阅实施计划'
+      : isAsk
+        ? '请回答下面的问题'
+        : '这个动作需要你确认'
+    : a?.state === 'approved'
+      ? isPlan
+        ? '已批准计划'
+        : isAsk
+          ? '已回答'
+          : '已放行'
+      : isPlan
+        ? '已驳回计划'
+        : isAsk
+          ? '已跳过'
+          : '已拒绝';
+  card.append(
+    h(
+      'div',
+      { class: 'approval-head' },
+      h('span', { class: `pill ${risk}`, text: RISK_LABEL[risk] ?? '需要确认' }),
+      h('span', { text: statusText }),
+      tool ? h('span', { class: 'tool-name', text: isPlan ? '计划审批' : isAsk ? '向用户提问' : tool }) : null,
+    ),
+  );
+  const reason = a?.decision?.reason ?? fallbackReason;
+  if (reason && !isPlan && !isAsk) card.append(h('p', { class: 'approval-reason', text: reason }));
+
+  if (isPlan) {
+    const plan = String(args.plan ?? '');
+    card.append(
+      h(
+        'div',
+        { class: 'plan-box' },
+        h('div', { class: 'plan-title', text: '实施计划' }),
+        h('div', { class: 'prose plan-prose', html: md(plan || '（计划内容为空）') }),
+      ),
+    );
+    if (pending) {
+      const note = h('textarea', { class: 'approval-note', rows: 2, placeholder: '拒绝时填写修改意见（批准可留空）' });
+      card.append(note);
+      card.append(
+        h(
+          'div',
+          { class: 'approval-actions' },
+          h('button', { class: 'btn primary', text: '批准并执行', onclick: () => void resolveApproval(a.id, 'approve', '') }),
+          h('button', { class: 'btn', text: '驳回计划', onclick: () => void resolveApproval(a.id, 'reject', note.value.trim()) }),
+        ),
+      );
+    }
+  } else if (isAsk) {
+    const questions = Array.isArray(args.questions) ? args.questions : [];
+    const selected = questions.map(() => new Set());
+    const customInputs = [];
+    questions.forEach((q, qi) => {
+      const box = h('div', { class: 'ask-q' });
+      const title = h('div', { class: 'ask-title' });
+      if (q.header) title.append(h('span', { class: 'ask-tag', text: q.header }));
+      title.append(h('span', { text: q.question }));
+      if (q.multiSelect) title.append(h('span', { class: 'ask-multi', text: '可多选' }));
+      box.append(title);
+      const opts = h('div', { class: 'ask-opts' });
+      (q.options ?? []).forEach((o, oi) => {
+        const btn = h(
+          'button',
+          { type: 'button', class: 'ask-opt', title: o.description || '' },
+          h('span', { class: 'ask-opt-label', text: o.label }),
+          o.description ? h('span', { class: 'ask-opt-desc', text: o.description }) : null,
+        );
+        if (pending) {
+          btn.addEventListener('click', () => {
+            if (q.multiSelect) {
+              if (selected[qi].has(oi)) selected[qi].delete(oi);
+              else selected[qi].add(oi);
+            } else {
+              if (selected[qi].has(oi)) selected[qi].clear();
+              else {
+                selected[qi].clear();
+                selected[qi].add(oi);
+              }
+            }
+            [...opts.children].forEach((c, ci) => c.classList?.toggle('is-selected', selected[qi].has(ci)));
+          });
+        }
+        opts.append(btn);
+      });
+      box.append(opts);
+      if (pending) {
+        const custom = h('input', { class: 'ask-custom', placeholder: '其他 / 补充回答（可选）' });
+        customInputs[qi] = custom;
+        box.append(custom);
+      }
+      card.append(box);
+    });
+    if (pending) {
+      card.append(
+        h(
+          'div',
+          { class: 'approval-actions' },
+          h('button', {
+            class: 'btn primary',
+            text: '提交回答',
+            onclick: () => {
+              const lines = [];
+              questions.forEach((q, qi) => {
+                const picks = [...selected[qi]].map((oi) => q.options?.[oi]?.label).filter(Boolean);
+                const extra = (customInputs[qi]?.value ?? '').trim();
+                if (picks.length || extra) {
+                  lines.push(`${qi + 1}. ${q.question}\n回答：${[picks.join('、'), extra].filter(Boolean).join('；')}`);
+                }
+              });
+              void resolveApproval(a.id, 'approve', lines.join('\n\n'));
+            },
+          }),
+          h('button', { class: 'btn', text: '跳过', onclick: () => void resolveApproval(a.id, 'reject', '') }),
+        ),
+      );
+    }
+  } else {
+    card.append(h('div', { class: 'approval-summary', text: a?.action?.summary ?? fallbackSummary }));
+    if (pending) {
+      const remember = h('input', { type: 'checkbox' });
+      const note = h('textarea', { class: 'approval-note', rows: 2, placeholder: '给模型的说明（可选，拒绝时尤其有用）' });
+      card.append(
+        h('label', { class: 'remember-row' }, remember, h('span', { text: '记住此类操作，之后自动允许（可在 /permissions 管理）' })),
+      );
+      card.append(note);
+      card.append(
+        h(
+          'div',
+          { class: 'approval-actions' },
+          h('button', {
+            class: 'btn primary',
+            text: '批准',
+            onclick: () => void resolveApproval(a.id, 'approve', note.value.trim(), remember.checked),
+          }),
+          h('button', { class: 'btn', text: '拒绝', onclick: () => void resolveApproval(a.id, 'reject', note.value.trim()) }),
+        ),
+      );
+    }
+  }
+  if (!pending && a?.note) card.append(h('div', { class: 'approval-reason', text: `备注：${a.note}` }));
+  return card;
+}
+
 function approvalBlock(t) {
   const id = t.data?.approvalId;
   const a = id ? state.approvals.get(id) : null;
   const pending = !a || a.state === 'pending';
-  const risk = a?.action?.risk ?? t.data?.risk;
-
-  const card = h(
-    'div',
-    { class: `approval${pending ? '' : ' is-resolved'}` },
-    h(
-      'div',
-      { class: 'approval-head' },
-      h('span', { class: `pill ${risk ?? 'medium'}`, text: RISK_LABEL[risk] ?? '需要确认' }),
-      h('span', { text: pending ? '这个动作需要你确认' : a.state === 'approved' ? '已放行' : '已拒绝' }),
-      a?.action?.tool ? h('span', { class: 'tool-name', text: a.action.tool }) : null,
-    ),
-    h('div', { class: 'approval-summary', text: a?.action?.summary ?? t.body ?? '' }),
-    a?.decision?.reason ? h('p', { class: 'approval-reason', text: a.decision.reason }) : null,
-    pending
-      ? h(
-          'div',
-          { class: 'approval-actions' },
-          h('button', { class: 'btn primary', text: '批准', onclick: () => void resolveApproval(id, 'approve') }),
-          h('button', { class: 'btn', text: '拒绝', onclick: () => void resolveApproval(id, 'reject') }),
-        )
-      : null,
-  );
-
-  return h('section', { class: 'block' }, labelRow('Guys', '审批'), card);
+  const tool = a?.action?.tool ?? t.data?.tool;
+  const label = tool === 'plan.exit' ? '计划审批' : tool === 'ask.user' ? '提问' : '审批';
+  const card = a
+    ? buildApprovalCard(a, { pending, fallbackSummary: t.body ?? '', fallbackRisk: t.data?.risk, fallbackReason: '' })
+    : h(
+        'div',
+        { class: 'approval' },
+        h('div', { class: 'approval-head' }, h('span', { class: `pill ${t.data?.risk ?? 'medium'}`, text: RISK_LABEL[t.data?.risk] ?? '需要确认' })),
+        h('div', { class: 'approval-summary', text: t.body || '等待审批详情…' }),
+      );
+  return h('section', { class: 'block' }, labelRow('Guys', label), card);
 }
 
 function squashed(s) {
@@ -1232,11 +1400,18 @@ async function copy(text) {
   }
 }
 
-async function resolveApproval(id, action) {
+async function resolveApproval(id, action, note = '', remember = false) {
   if (!id) return;
   try {
-    await api(`/api/approvals/${id}`, { method: 'POST', body: { action } });
-    toast(action === 'approve' ? '已放行' : '已拒绝');
+    const d = await api(`/api/approvals/${id}`, {
+      method: 'POST',
+      body: { action, ...(note ? { note } : {}), ...(remember ? { remember: true } : {}) },
+    });
+    if (action === 'approve') {
+      toast(d.remembered ? `已放行，并记住规则：${d.remembered}` : note ? '已提交' : '已放行');
+    } else {
+      toast(note ? '已驳回' : '已拒绝');
+    }
   } catch (err) {
     toast(err.message);
   }
@@ -1475,7 +1650,27 @@ async function send(text) {
     $('#input').value = '';
     autosize();
     renderComposerChips();
+
     if (d.conversation) state.conversations.set(d.conversation.id, d.conversation);
+
+    // 内置命令（/compact /context /rewind /permissions /help 等）：不创建任务，结果用对话框展示
+    if (d.handled && !d.tasks?.length) {
+      if (d.conversation && state.selectedConvId === d.conversation.id) {
+        if (d.conversation.turns?.length) selectConversation(d.conversation.id);
+        else {
+          state.selectedId = null;
+          renderSidebar();
+          renderHead();
+          renderStream('top');
+        }
+      } else {
+        renderSidebar();
+      }
+      if (d.notice) showNotice(d.title || '命令结果', d.notice);
+      return;
+    }
+    if (d.handled && d.notice) toast(d.notice);
+
     if (d.tasks?.length) {
       const first = d.tasks[0];
       const cid = d.conversation?.id ?? first.conversationId;
@@ -1550,7 +1745,7 @@ function setupCommandPalette(input) {
     if (!m) return close();
     const list = await ensureCommands();
     const q = m[1].toLowerCase();
-    items = list.filter((c) => c.name.startsWith(q)).slice(0, 8);
+    items = list.filter((c) => c.name.startsWith(q)).slice(0, 12);
     active = 0;
     paint();
   };
@@ -2203,23 +2398,9 @@ function terminalTab(task) {  const traces = state.traces.get(task.id) ?? [];
 }
 
 function approvalCard(a) {
-  return h(
-    'div',
-    { class: 'approval', style: 'margin:8px 0' },
-    h(
-      'div',
-      { class: 'approval-head' },
-      h('span', { class: `pill ${a.action?.risk ?? 'medium'}`, text: RISK_LABEL[a.action?.risk] ?? '' }),
-      h('span', { text: '这个动作需要你确认' }),
-    ),
-    h('div', { class: 'approval-summary', text: a.action?.summary ?? '' }),
-    h(
-      'div',
-      { class: 'approval-actions' },
-      h('button', { class: 'btn primary', text: '批准', onclick: () => void resolveApproval(a.id, 'approve') }),
-      h('button', { class: 'btn', text: '拒绝', onclick: () => void resolveApproval(a.id, 'reject') }),
-    ),
-  );
+  const card = buildApprovalCard(a, { pending: a.state === 'pending' });
+  card.style.margin = '8px 0';
+  return card;
 }
 
 function journalTab() {

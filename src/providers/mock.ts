@@ -47,12 +47,65 @@ export class MockProvider implements ModelProvider {
       };
     }
 
+    // 上下文摘要调用：无工具 + 系统提示要求压缩；返回结构化摘要，让 /compact 与自动压缩可离线验证
+    if (req.tools.length === 0 && system.includes('压缩')) {
+      const summary = [
+        '## 摘要（mock）',
+        '- 目标：按用户要求处理当前任务',
+        '- 动作/决定：已浏览工作区并记录任务笔记',
+        '- 文件改动：GUYS_NOTES.md（若已生成）',
+        '- 报错与修复：无',
+        '- 验证：由 mock provider 生成的占位摘要',
+        '- 进度/下一步：继续当前目标',
+        '- 用户偏好/反馈：无',
+      ].join('\n');
+      return {
+        message: { role: 'assistant', content: summary },
+        usage: mockUsage(estimateTokens(system + lastUser), estimateTokens(summary)),
+        finishReason: 'stop',
+      };
+    }
+
     // 执行阶段：按轮次推进
     const turn = req.messages.filter((m) => m.role === 'assistant').length;
     const stream = (text: string) => {
       if (!req.onToken) return;
       for (const chunk of text.match(/[\s\S]{1,12}/g) ?? []) req.onToken(chunk);
     };
+
+    // 计划模式演示：只读探索 → plan.exit 提交计划 → 用户批准后走正常写入
+    const systemText = req.messages.find((m) => m.role === 'system')?.content ?? '';
+    const lastMsg = req.messages[req.messages.length - 1];
+    const lastTool = lastMsg?.role === 'tool' ? lastMsg.content ?? '' : '';
+    if (systemText.includes('当前处于计划模式') && lastTool.includes('用户已批准你的计划')) {
+      stream('计划已批准，开始按计划执行。');
+      if (turn <= 1) {
+        return reply('计划已批准，先确认工作区里的笔记文件。', {
+          id: 'mock_call_plan_read',
+          name: 'fs.read',
+          arguments: JSON.stringify({ path: 'GUYS_NOTES.md' }),
+        });
+      }
+      return reply('计划已批准，开始按计划执行。', {
+        id: 'mock_call_plan_write',
+        name: 'fs.write',
+        arguments: JSON.stringify({
+          path: 'GUYS_NOTES.md',
+          content: `# Guys 任务笔记\n\n## 目标\n${lastUser}\n\n## 观察\n- 已按批准的计划执行\n- 由 mock provider 生成，用于验证计划模式\n`,
+        }),
+      });
+    }
+    if (systemText.includes('当前处于计划模式') && lastTool.includes('用户驳回了计划')) {
+      stream('按修改意见调整计划后再提交。');
+      return reply('按修改意见调整计划后再提交。', {
+        id: 'mock_call_plan_retry',
+        name: 'plan.exit',
+        arguments: JSON.stringify({
+          plan: `## 目标\n${lastUser}\n\n## 步骤\n1. 读取现有文件（如存在）\n2. 写入 GUYS_NOTES.md\n3. 汇报结果\n\n## 验证\n- 确认 GUYS_NOTES.md 内容\n（已根据你的意见调整）`,
+        }),
+      });
+    }
+
 
     if (turn === 0) {
       stream('先看一下工作区里有什么。');
@@ -64,6 +117,25 @@ export class MockProvider implements ModelProvider {
     }
 
     if (turn === 1) {
+      if (systemText.includes('当前处于计划模式') && toolNames.includes('plan.exit')) {
+        stream('探索完成，提交实施计划等待批准。');
+        return reply('探索完成，提交实施计划等待批准。', {
+          id: 'mock_call_plan',
+          name: 'plan.exit',
+          arguments: JSON.stringify({
+            plan: `## 目标\n${lastUser}\n\n## 步骤\n1. 列出工作区文件\n2. 读取已有笔记（如存在）\n3. 写入 GUYS_NOTES.md\n\n## 验证\n- 确认 GUYS_NOTES.md 已生成`,
+          }),
+        });
+      }
+      stream('先读一下已有的笔记（如果存在），避免覆盖没看过的内容。');
+      return reply('先读一下已有的笔记（如果存在），避免覆盖没看过的内容。', {
+        id: 'mock_call_read',
+        name: 'fs.read',
+        arguments: JSON.stringify({ path: 'GUYS_NOTES.md' }),
+      });
+    }
+
+    if (turn === 2) {
       stream('把这次任务的目标和观察记成一份笔记。');
       return reply('把这次任务的目标和观察记成一份笔记。', {
         id: 'mock_call_2',

@@ -43,6 +43,8 @@ export interface TaskUsage {
   contextWindow?: number;
   /** 估算成本（美元），按内置单价表算，仅用于自我预警 */
   costUsd?: number;
+  /** 本轮任务里做过多少次上下文压缩（模型摘要） */
+  compactions?: number;
   startedAt?: number;
   endedAt?: number;
   /** 等人类审批的累计时长；看门狗用它把「人不在」从执行时间里扣掉 */
@@ -63,6 +65,10 @@ export interface Conversation {
   turns: string[];
   archived: boolean;
   archivedAt?: number;
+  /** 会话级滚动摘要：/compact 生成，后续轮次只带摘要 + 之后的轮次 */
+  summary?: string;
+  /** 摘要覆盖到第几轮（turns 的下标 + 1） */
+  summaryThrough?: number;
   createdAt: number;
   updatedAt: number;
 }
@@ -108,6 +114,27 @@ export interface TaskClusterRef {
   peers: string[];
 }
 
+/** 计划模式状态：只读探索 → 提交计划等待批准 → 批准执行 / 驳回修改 */
+export interface TaskPlan {
+  state: 'exploring' | 'awaiting_approval' | 'rejected' | 'approved';
+  content?: string;
+  feedback?: string;
+  updatedAt: number;
+}
+
+/** 一次 ask.user 的结构化选择题 */
+export interface AskQuestionOption {
+  label: string;
+  description?: string;
+}
+
+export interface AskQuestion {
+  header?: string;
+  question: string;
+  multiSelect?: boolean;
+  options: AskQuestionOption[];
+}
+
 /** 失败归因：只分能指导下一步动作的几类 */
 export type FailureKind = 'environment' | 'permission' | 'model' | 'budget' | 'requirement' | 'unknown';
 
@@ -144,6 +171,11 @@ export interface Task {
   repoMode?: 'worktree' | 'copy';
   /** 属于哪个会话（同一会话里可以继续追问） */
   conversationId?: string;
+  /** 计划模式：只读探索并提交计划，用户批准后才允许动手 */
+  planMode?: boolean;
+  plan?: TaskPlan;
+  /** 本轮结束后工作区快照，/rewind 用它回退 */
+  snapshot?: { sha: string; at: number };
   /** 追问时带上的前几轮摘要（用户原话 + 上一轮结论），让执行体看懂「它/这个」指什么 */
   history?: string;
   /** 属于某个集群时的身份（成员任务才有） */
@@ -216,6 +248,8 @@ export interface ActionDescriptor {
   tool: string;
   /** 归属的会话/任务，用于累计风险分 */
   session?: string;
+  /** 任务工作区：用于加载项目级权限规则 */
+  workspace?: string;
   args: Record<string, unknown>;
   /** 由 Policy 计算得出 */
   risk?: RiskLevel;
@@ -353,12 +387,31 @@ export interface ModelProvider {
 /* 工具层                                                              */
 /* ------------------------------------------------------------------ */
 
+/** 本轮任务里对某个文件的读取记录：没读过就不许覆盖，读后被外部改过要重新读 */
+export interface FileReadState {
+  mtimeMs: number;
+  size: number;
+  readAt: number;
+  /** 是否完整读过（不带 offset/limit） */
+  full: boolean;
+}
+
 export interface ToolContext {
   task: Task;
   workspace: string;
   signal: AbortSignal;
   /** 当前文件策略档位；fs.* 工具按它判边界（不传默认 workspace-write） */
   fsProfile?: FsProfile;
+  /** 当前是否处于计划模式（只读探索） */
+  planMode?: boolean;
+  /** 本轮已读文件状态；Worker 传入，子 Agent 复用 */
+  fileState?: Map<string, FileReadState>;
+  /** 计划模式：进入只读探索（由 Worker 写入任务状态） */
+  enterPlanMode?: () => void;
+  /** 计划模式：提交计划并等待用户批准；返回是否批准与反馈 */
+  submitPlan?: (plan: string) => Promise<{ approved: boolean; feedback?: string }>;
+  /** 向用户提选择题并等待回答 */
+  askUser?: (questions: AskQuestion[]) => Promise<{ answered: boolean; text: string }>;
   /** 工具内部想上报进度时调用 */
   report: (text: string) => void;
 }

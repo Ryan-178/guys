@@ -1,7 +1,7 @@
 {
   "name": "guys-desktop",
   "productName": "Guys",
-  "version": "1.7.0",
+  "version": "1.8.0",
   "description": "Guys — 桌面版（原生窗口，不再是浏览器标签页）",
   "main": "dist/main.cjs",
   "private": true,

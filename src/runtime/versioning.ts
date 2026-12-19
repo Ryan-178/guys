@@ -98,6 +98,21 @@ export function latestSnapshot(dir: string): Snapshot | undefined {
   }
 }
 
+/** 工作区最初那次提交（/rewind 0 回到对话开始前） */
+export function firstSnapshot(dir: string): Snapshot | undefined {
+  if (!initialized(dir)) return undefined;
+  try {
+    const root = git(['rev-list', '--max-parents=0', 'HEAD'], dir).trim().split('\n').pop();
+    if (!root) return undefined;
+    const out = git(['show', '-s', '--format=%H%x09%ct%x09%s', root], dir).trim();
+    if (!out) return undefined;
+    const [sha, at, ...rest] = out.split('\t');
+    return { sha: sha!, at: Number(at) * 1000, message: rest.join('\t') };
+  } catch {
+    return undefined;
+  }
+}
+
 /** 倒序列出快照，最多 limit 条 */
 export function listSnapshots(dir: string, limit = 50): Snapshot[] {
   if (!initialized(dir)) return [];

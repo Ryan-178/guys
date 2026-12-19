@@ -1,6 +1,6 @@
 # Guys
 
-**一个常驻、跨平台、多任务并行的 Super Agent 工作台。**（v1.7）
+**一个常驻、跨平台、多任务并行的 Super Agent 工作台。**（v1.8）
 
 Guys 不是「一个聊天窗口里的助手」。它是待在后台的一套系统：接收来自网页、飞书、GitHub 的消息，把它们拆成任务，派给多个执行体并行推进，遇到高风险动作才回来找你。
 
@@ -187,18 +187,38 @@ pnpm build:exe win32-arm64
 
 ---
 
+## v1.8：向成熟 Coding Agent 对齐核心工作方式
+
+这一版对照公开可观察的交互与架构思想，独立实现了几项真正影响日常使用的核心能力（不搬运任何泄露的专有源码）：
+
+| 能力 | v1.8 的做法 |
+| --- | --- |
+| 先想清楚再动手 | **计划模式**：`/plan <目标>` 或让模型调用 `plan.enter` 进入只读探索阶段——此时只暴露只读工具，任何写操作都会被拒绝；方案明确后由 `plan.exit` 提交实施计划，工作台弹出**计划审批卡**（Markdown 计划 + 修改意见 + 批准并执行 / 驳回计划），批准后才恢复完整工具集并开始落盘，驳回意见会回给模型改计划 |
+| 需要用户做选择 | 新增 `ask.user` 工具：模型用 1~4 道单选/多选题向用户澄清，界面渲染为**提问卡**（选项按钮 + 你自己补充输入 + 跳过），回答会作为工具结果回给模型 |
+| 不想每次点同意 | **权限规则系统**：用户级 `settings.json` 与项目级 `.guys/settings.json` 支持 `allow / ask / deny` 规则（如 `shell.run(npm test *)`、`fs.edit(src/**)`），优先级 `deny > ask > allow`；审批卡上的「记住此类操作」会自动推导一条克制的 allow 规则，`/permissions` 可增删查看；observe 模式的只读边界不可被 allow 规则突破 |
+| 模型老是整文件覆盖 | **先读后写 + 精确编辑**：`fs.read` 输出带行号的全文并记录读取状态；写入已存在文件前必须先读，读片段不许直接整文件覆盖，外部改过要重读；优先用 `fs.edit` 做唯一匹配的局部替换（多处匹配需 `replaceAll`） |
+| 上下文一长就退化 | **分层上下文压缩**：先对较早的长工具输出做轻量折叠（microcompact），接近模型窗口 78% 时调用模型生成结构化摘要（目标 / 决策 / 文件改动 / 验证 / 下一步），保留 system 提示并替换旧消息；`/compact` 可手动生成**会话滚动摘要**，之后只注入摘要 + 新对话，`/context` 查看窗口、轮次与摘要状态 |
+| 常用操作藏在菜单里 | 新增内置斜杠命令：`/plan` `/compact` `/context` `/init` `/memory` `/rewind` `/permissions` `/help`，输入 `/` 的命令面板里直接补全；`/rewind N` 可把工作区快照与对话一起回退到第 N 轮（0 = 开始前） |
+| 钩子只能前后置 | Hooks 扩展为 `preToolUse / postToolUse / userPromptSubmit / preCompact / stop / sessionStart`：用户提交提示词时可阻止或追加上下文，压缩前可附加保留要求，任务结束时可做收尾观测 |
+| 调研也要守只读 | 子代理新增 `explore` 类型：硬性只读、不执行命令，结论要求带文件路径与行号证据；计划模式下的子代理同样只读 |
+| 模型对工作区没概念 | 重写系统提示：环境快照（工作目录 / 平台 / 日期 / git 分支与改动）、多级项目指令（`GUYS.md` / `AGENTS.md` / `CLAUDE.md`）、长期记忆注入，并明确先读后写、最小改动、先验证、批量只读、后台任务不干等、仅明确要求才提交推送等原则 |
+
+测试：新增 `test/v20.test.ts` 15 组用例覆盖以上全部机制，全量 **265/265** 通过；桌面端类型检查与打包、GUI 实测（命令面板、`/help`、`/context`、`/compact`、`/plan` 计划审批卡批准执行）同步通过。
+
+---
+
 ## v1.6：桌面版（原生窗口）+ 一键安装包
 
 v1.5 之前 Guys 的外壳是「单文件 exe → 启动服务 → 打开浏览器标签页」。v1.6 多了一种**正式桌面形态**：基于 Electron 45 的 Guys 桌面应用 —— 一个原生应用窗口，没有地址栏、没有标签页、没有黑窗，窗口里就是工作台；Guys 的 HTTP 服务跑在同一个主进程里，关掉窗口就停服务退出。
 
 | 平台 | 文件 | 说明 |
 | --- | --- | --- |
-| **Windows x64（推荐）** | `Guys-Setup-1.7.0-x64.exe` | **一键安装程序**：双击 → 选择安装目录（默认 `%LOCALAPPDATA%\Programs\Guys`，不需要管理员权限）→ 进度条 → 装完自动打开 Guys 窗口；自动建桌面与开始菜单快捷方式；「设置 → 应用和功能」里有卸载项 |
-| Windows x64（便携） | `Guys-1.7.0-win-x64.zip` | 解压即用，不写注册表、不建快捷方式 |
-| Linux x64 | `Guys-1.7.0-linux-x86_64.AppImage` | `chmod +x` 后双击即开 |
-| Linux x64（tar 包） | `Guys-1.7.0-linux-x64.tar.gz` | 解压后运行 `Guys` |
-| macOS Apple Silicon | `Guys-1.7.0-mac-arm64.zip` | 解压得到 `Guys.app`；未签名，首次右键 → 打开（或 `xattr -dr com.apple.quarantine Guys.app`） |
-| macOS Intel | `Guys-1.7.0-mac-x64.zip` | 同上 |
+| **Windows x64（推荐）** | `Guys-Setup-1.8.0-x64.exe` | **一键安装程序**：双击 → 选择安装目录（默认 `%LOCALAPPDATA%\Programs\Guys`，不需要管理员权限）→ 进度条 → 装完自动打开 Guys 窗口；自动建桌面与开始菜单快捷方式；「设置 → 应用和功能」里有卸载项 |
+| Windows x64（便携） | `Guys-1.8.0-win-x64.zip` | 解压即用，不写注册表、不建快捷方式 |
+| Linux x64 | `Guys-1.8.0-linux-x86_64.AppImage` | `chmod +x` 后双击即开 |
+| Linux x64（tar 包） | `Guys-1.8.0-linux-x64.tar.gz` | 解压后运行 `Guys` |
+| macOS Apple Silicon | `Guys-1.8.0-mac-arm64.zip` | 解压得到 `Guys.app`；未签名，首次右键 → 打开（或 `xattr -dr com.apple.quarantine Guys.app`） |
+| macOS Intel | `Guys-1.8.0-mac-x64.zip` | 同上 |
 
 **怎么关 Guys（桌面版）**：
 

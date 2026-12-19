@@ -13,11 +13,14 @@ import type { ToolRegistry } from '../tools/registry.js';
 import type { ModelProvider, ProviderName } from '../types.js';
 import { costOf } from '../kernel/pricing.js';
 import { Policy, summarizeAction } from './policy.js';
-import { compactMessages, foldedCount, workerSystemPrompt, workerUserPrompt } from './context.js';
+import { compactMessages, environmentSnapshot, foldedCount, workerSystemPrompt, workerUserPrompt } from './context.js';
+import { compactMessagesWithModel, estimateMessageTokens, microcompactMessages } from './compact.js';
+import { statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import { backgroundNoticeText } from '../runtime/background.js';
 import { prepareWorkspace, stageAttachments } from '../runtime/workspace.js';
 import { id, log, now, safeJson, truncate, estimateTokens, COLORS } from '../kernel/util.js';
-import type { ChatMessage } from '../types.js';
+import type { AskQuestion, ChatMessage, FileReadState, RiskLevel } from '../types.js';
 
 export interface WorkerDeps {
   store: Store;
@@ -42,6 +45,8 @@ export interface WorkerDeps {
   background?: import('../runtime/background.js').BackgroundTasks;
   /** 运行期开关（扩展思考 / Research），由 Orchestrator 提供，可热切换 */
   flags?: () => { thinking: boolean; research: boolean; selfCheck?: boolean };
+  /** 长期记忆检索：按当前任务目标召回可能相关的事实 */
+  memory?: (query: string) => string[] | Promise<string[]>;
   /**
    * 远端执行时，审批不在这里等人，而是交给节点代理转给服务端。
    * 本地 Worker 不传这个钩子，行为完全不变。
@@ -64,9 +69,42 @@ export interface WorkerDeps {
   }) => void;
 }
 
-interface Waiter {
-  resolve: (ok: boolean) => void;
+interface HumanDecision {
+  approved: boolean;
+  note?: string;
 }
+
+interface Waiter {
+  resolve: (decision: HumanDecision) => void;
+}
+
+interface ToolRuntimeState {
+  planMode: boolean;
+  fileState: Map<string, FileReadState>;
+}
+
+/** 计划模式（只读探索阶段）允许调用的工具：其余工具一律拒绝 */
+export const PLAN_MODE_TOOLS = new Set([
+  'fs.read',
+  'fs.list',
+  'fs.search',
+  'git.status',
+  'git.diff',
+  'web.search',
+  'web.fetch',
+  'skill.list',
+  'skill.read',
+  'office.read',
+  'asr.status',
+  'computer.screen',
+  'shell.list',
+  'shell.output',
+  'todo.write',
+  'agent.delegate',
+  'ask.user',
+  'plan.enter',
+  'plan.exit',
+]);
 
 /**
  * Worker：一个任务的执行体。
@@ -115,10 +153,20 @@ export class Worker {
     this.pauseStart = 0;
     const startedAt = now();
 
+    const planApproved = task.plan?.state === 'approved';
+    const initialPlanMode =
+      !planApproved &&
+      (task.planMode === true ||
+        task.plan?.state === 'exploring' ||
+        task.plan?.state === 'awaiting_approval' ||
+        task.plan?.state === 'rejected');
+    const state: ToolRuntimeState = { planMode: initialPlanMode, fileState: new Map() };
+
     this.patchTask(task.id, {
       state: 'running',
       workerId: this.id,
       attempts: task.attempts + 1,
+      ...(initialPlanMode ? { planMode: true } : {}),
       usage: { ...task.usage, startedAt, contextWindow: task.budget.maxTokens },
     });
     this.patchWorker({ state: 'busy', taskId: task.id, startedAt, step: 0, tokens: 0, heartbeatAt: startedAt });
@@ -131,7 +179,20 @@ export class Worker {
     const beat = setInterval(() => this.patchWorker({ heartbeatAt: now() }), 15_000);
     beat.unref?.();
 
-    const messages: ChatMessage[] = [
+    let memoryText = '';
+    try {
+      const query = `${task.title} ${task.goal} ${(task.history ?? '').slice(-1200)}`.slice(0, 2000);
+      const facts = (await this.deps.memory?.(query)) ?? [];
+      const lines = facts
+        .filter((f) => typeof f === 'string' && f.trim())
+        .slice(0, 12)
+        .map((f) => `- ${f.trim()}`);
+      memoryText = lines.join('\n').slice(0, 3000);
+    } catch {
+      memoryText = '';
+    }
+
+    let messages: ChatMessage[] = [
       {
         role: 'system',
         content: workerSystemPrompt(task, workspace, {
@@ -143,6 +204,9 @@ export class Worker {
           subagents: this.deps.subagentModels?.() ?? '',
           computer: this.deps.computer?.() ?? '',
           history: task.history ?? '',
+          env: environmentSnapshot(workspace),
+          memory: memoryText,
+          planMode: initialPlanMode,
         }),
       },
       { role: 'user', content: workerUserPrompt(task) },
@@ -156,10 +220,31 @@ export class Worker {
     let failure: string | undefined;
     let completed = false;
     let lastFolded = 0;
+    let compactions = 0;
 
     log(this.name, `▶ ${task.title}`, COLORS.cyan);
 
     try {
+      // Claude Code 风格的生命周期钩子：sessionStart 只在新会话第一轮跑，userPromptSubmit 每轮都跑
+      const hooks = this.deps.hooks?.();
+      if (hooks) {
+        if (!task.history) {
+          const startRes = hooks.sessionStart(`${task.title}：${task.goal.slice(0, 300)}`, workspace);
+          if (startRes.output) {
+            messages.push({ role: 'user', content: `（sessionStart 钩子输出，仅作背景）\n${startRes.output}` });
+            this.trace(task, 'system', '钩子', `sessionStart：${startRes.output.slice(0, 300)}`);
+          }
+        }
+        const submitRes = hooks.userPromptSubmit(task.goal, workspace);
+        if (submitRes.output) {
+          messages.push({ role: 'user', content: `（userPromptSubmit 钩子输出）\n${submitRes.output}` });
+          this.trace(task, 'system', '钩子', `userPromptSubmit：${submitRes.output.slice(0, 300)}`);
+        }
+        if (submitRes.blocked) {
+          throw new Error(`用户提示词钩子阻止：${submitRes.reason}`);
+        }
+      }
+
       while (true) {
         if (this.abort.signal.aborted) throw new AbortedError();
         if (steps >= task.budget.maxSteps) {
@@ -183,7 +268,54 @@ export class Worker {
           this.trace(task, 'system', '后台任务结束', `${done.id} · ${done.state} · ${done.command.slice(0, 120)}`);
         }
 
-        // 上下文压缩：只在折叠量真的变大时留一条痕，避免每步刷屏
+        // 1) microcompact：较早的长工具输出折叠成短摘要，不调用模型、不丢动作链
+        if (messages.length > 16) {
+          const micro = microcompactMessages(messages, { keepRecent: 8, maxChars: 1800 });
+          if (micro.changed > 0) {
+            messages = micro.messages;
+            this.trace(task, 'system', '上下文压缩', `折叠了 ${micro.changed} 条较早的工具输出（约省 ${micro.savedChars} 字符）。`);
+          }
+        }
+
+        // 2) 模型摘要压缩：接近当前模型上下文窗口阈值时，把整段工作压成结构化摘要
+        const limit = Math.max(16_000, task.budget.maxTokens || 1_000_000);
+        let estimated = estimateMessageTokens(messages);
+        if (estimated > limit * 0.78 && messages.length > 6 && compactions < 6) {
+          try {
+            const hookRes = this.deps.hooks?.()?.preCompact(`上下文约 ${estimated} tokens，接近窗口 ${limit}`, workspace);
+            const compacted = await compactMessagesWithModel(this.deps.provider, messages, {
+              instruction: hookRes?.output ?? '',
+              signal: this.abort.signal,
+            });
+            if (compacted.ok && compacted.messages) {
+              messages = compacted.messages;
+              compactions += 1;
+              if (compacted.usage) {
+                const cu = compacted.usage;
+                tokens += cu.promptTokens + cu.completionTokens + (cu.cacheReadTokens ?? 0) + (cu.cacheWriteTokens ?? 0);
+                costUsd += costOf(this.deps.provider.name as ProviderName, this.deps.provider.model, cu).total;
+                this.deps.onUsage?.({
+                  kind: 'task',
+                  taskId: task.id,
+                  provider: this.deps.provider.name,
+                  model: this.deps.provider.model,
+                  usage: cu,
+                });
+              }
+              estimated = estimateMessageTokens(messages);
+              this.patchTask(task.id, {
+                usage: { steps, tokens, costUsd, compactions, contextTokens: estimated, contextWindow: limit },
+              });
+              this.trace(task, 'system', '上下文压缩', `上下文接近上限，已用模型摘要压缩到约 ${estimated} tokens（第 ${compactions} 次）。`);
+            } else {
+              this.trace(task, 'system', '上下文压缩', `模型摘要不可用，退回静态裁剪：${compacted.error ?? '未知错误'}`);
+            }
+          } catch (err) {
+            this.trace(task, 'system', '上下文压缩', `模型摘要失败，退回静态裁剪：${(err as Error).message.slice(0, 160)}`);
+          }
+        }
+
+        // 3) 兜底静态折叠（只在真的超过阈值时留一条痕）
         const folded = foldedCount(messages);
         if (folded > lastFolded) {
           this.trace(task, 'system', '上下文压缩', `已折叠 ${folded} 条中间步骤，保留任务定义与最近动作。`);
@@ -192,7 +324,7 @@ export class Worker {
 
         const res = await this.deps.provider.chat({
           messages: fitContext(messages, task.budget.maxTokens),
-          tools: this.deps.tools.schemas(),
+          tools: this.toolsFor(state.planMode),
           signal: this.abort.signal,
           onToken: (delta) => this.deps.onStream?.(task.id, delta),
           thinking: flags.thinking,
@@ -222,7 +354,7 @@ export class Worker {
         this.patchWorker({ tokens, heartbeatAt: now() });
         // 实时把用量/上下文写回任务：界面上的进度条每步都动，而不是等结束才蹦一下
         this.patchTask(task.id, {
-          usage: { steps, tokens, costUsd, contextTokens, contextWindow: task.budget.maxTokens },
+          usage: { steps, tokens, costUsd, contextTokens, contextWindow: task.budget.maxTokens, compactions },
         });
         messages.push(res.message);
 
@@ -259,7 +391,7 @@ export class Worker {
         // OpenAI Chat 的 tool 消息只能带文本，Anthropic/Gemini/Responses 同样把图片放在 user 内容里
         const toolImages: import('../types.js').ChatImage[] = [];
         for (const call of res.message.toolCalls) {
-          const result = await this.runTool(task, workspace, call);
+          const result = await this.runTool(task, workspace, call, state);
           messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: result.output });
           if (result.images?.length) toolImages.push(...result.images);
         }
@@ -300,19 +432,30 @@ export class Worker {
       });
       this.trace(task, 'worker.report', '完成', digest);
       log(this.name, `✔ ${task.title}`, COLORS.green);
+      const stopRes = this.deps.hooks?.()?.stop(digest, workspace, `task=${task.id}`);
+      if (stopRes?.output) this.trace(task, 'system', '钩子', `stop：${stopRes.output.slice(0, 500)}`);
     } else {
       const reason = failure ?? '未知错误';
       this.finish(task, 'failed', { error: reason, failureKind: classifyFailure(reason) });
       this.trace(task, 'worker.report', '失败', reason);
       log(this.name, `✖ ${task.title}: ${failure}`, COLORS.red);
+      const stopRes = this.deps.hooks?.()?.stop(reason, workspace, `task=${task.id} failed`);
+      if (stopRes?.output) this.trace(task, 'system', '钩子', `stop：${stopRes.output.slice(0, 500)}`);
     }
 
-    this.patchTask(task.id, { usage: { steps, tokens, costUsd, startedAt, endedAt } });
+    this.patchTask(task.id, { usage: { steps, tokens, costUsd, startedAt, endedAt, compactions } });
     this.deps.policy.clearSession(task.id);
     this.patchWorker({ state: 'idle', taskId: undefined, heartbeatAt: now() });
 
     const latest = this.deps.store.tasks.get(task.id);
     if (latest) this.deps.onFinished(latest);
+  }
+
+  /** 计划模式下只暴露只读工具与计划/提问工具，减少 token 浪费也避免误调写工具 */
+  private toolsFor(planMode: boolean): import('../types.js').ToolSchema[] {
+    const all = this.deps.tools.schemas();
+    if (!planMode) return all;
+    return all.filter((t) => PLAN_MODE_TOOLS.has(t.name));
   }
 
   /* ------------------------------------------------------------ */
@@ -323,6 +466,7 @@ export class Worker {
     task: Task,
     workspace: string,
     call: ToolCall,
+    state: ToolRuntimeState,
   ): Promise<{ output: string; images?: import('../types.js').ChatImage[] }> {
     const tool = this.deps.tools.get(call.name);
     if (!tool) {
@@ -331,13 +475,27 @@ export class Worker {
     }
 
     const args = safeJson<Record<string, unknown>>(call.arguments || '{}', {});
-    const decision = this.deps.policy.decide({ tool: call.name, args, session: task.id });
+    const planDenied = state.planMode && !PLAN_MODE_TOOLS.has(call.name);
+    const decision: PolicyDecision = planDenied
+      ? {
+          verdict: 'deny',
+          risk: tool.risk,
+          reason: `当前处于计划模式（只读探索阶段），不能调用 ${call.name}；请只读调研后用 plan.exit 提交计划。`,
+        }
+      : this.deps.policy.decide({ tool: call.name, args, session: task.id, workspace });
 
     this.trace(task, 'tool.call', call.name, summarizeAction({ tool: call.name, args }), {
       args: redact(args),
       risk: decision.risk,
       verdict: decision.verdict,
     });
+
+    if (planDenied) {
+      this.trace(task, 'tool.result', call.name, `计划模式只读：${decision.reason}`);
+      return {
+        output: `计划模式只读：${decision.reason} 请继续只读探索；方案明确后调用 plan.exit 把计划交给用户批准，批准后工具会自动恢复。`,
+      };
+    }
 
     // 钩子排在策略之前：用户的 preToolUse 能拦住策略允许的动作（例如「禁写 package.json」）
     const hooks = this.deps.hooks?.();
@@ -356,8 +514,8 @@ export class Worker {
     }
 
     if (decision.verdict === 'ask') {
-      const approved = await this.askApproval(task, call.name, args, decision);
-      if (!approved) {
+      const human = await this.askApproval(task, call.name, args, decision);
+      if (!human.approved) {
         this.trace(task, 'tool.result', call.name, '人类拒绝');
         return { output: '人类拒绝了这一步。请给出不需要该动作的替代方案，或直接说明卡在哪里。' };
       }
@@ -367,7 +525,71 @@ export class Worker {
       task,
       workspace,
       signal: this.abort!.signal,
-      fsProfile: this.deps.fsProfile?.(),
+      fsProfile: state.planMode || this.deps.fsProfile?.() === 'read-only' ? 'read-only' : this.deps.fsProfile?.(),
+      planMode: state.planMode,
+      fileState: state.fileState,
+      enterPlanMode: () => {
+        if (state.planMode) return;
+        state.planMode = true;
+        this.patchTask(task.id, {
+          planMode: true,
+          plan: { state: 'exploring', updatedAt: now() },
+        });
+        this.trace(task, 'system', '计划模式', '进入只读探索；完成后调用 plan.exit 提交计划，等待用户批准。');
+      },
+      submitPlan: async (plan: string): Promise<{ approved: boolean; feedback?: string }> => {
+        if (!state.planMode) return { approved: false, feedback: '当前不在计划模式' };
+        this.patchTask(task.id, {
+          planMode: true,
+          plan: { state: 'awaiting_approval', content: plan, updatedAt: now() },
+        });
+        this.trace(task, 'system', '实施计划', truncate(plan, 6000));
+        const human = await this.requestHuman(
+          task,
+          {
+            tool: 'plan.exit',
+            args: { plan },
+            risk: 'low',
+            summary: '提交实施计划，等待你批准',
+          },
+          {
+            title: '等待批准计划',
+            reason: '计划模式：请审阅实施计划。批准后切回正常执行；拒绝时可在备注里写修改意见。',
+          },
+        );
+        if (human.approved) {
+          state.planMode = false;
+          this.patchTask(task.id, {
+            planMode: false,
+            plan: { state: 'approved', content: plan, updatedAt: now() },
+          });
+          this.trace(task, 'system', '计划已批准', '已切回正常执行模式，开始按计划实施。');
+          return { approved: true };
+        }
+        this.patchTask(task.id, {
+          planMode: true,
+          plan: { state: 'rejected', content: plan, feedback: human.note, updatedAt: now() },
+        });
+        this.trace(task, 'system', '计划被驳回', human.note || '用户拒绝了该计划');
+        return { approved: false, feedback: human.note };
+      },
+      askUser: async (questions: AskQuestion[]): Promise<{ answered: boolean; text: string }> => {
+        const preview = questions
+          .map((q, i) => `${i + 1}. ${q.question}`)
+          .join('\n')
+          .slice(0, 500);
+        const human = await this.requestHuman(
+          task,
+          {
+            tool: 'ask.user',
+            args: { questions },
+            risk: 'low',
+            summary: `向用户提问（${questions.length} 题）：${questions[0]?.question?.slice(0, 80) ?? ''}`,
+          },
+          { title: '等待你的回答', reason: preview || '模型提出了选择题，请选择或填写回答。' },
+        );
+        return { answered: human.approved, text: human.note ?? '' };
+      },
       report: (text: string) => this.trace(task, 'system', '进度', text),
     };
 
@@ -376,6 +598,20 @@ export class Worker {
       if (hooks) {
         const note = hooks.post(call.name, args, workspace, result.output);
         if (note) this.trace(task, 'system', '钩子', note);
+      }
+      // fs.patch 改了文件之后刷新文件状态：后续 fs.edit 允许继续改，但整文件覆盖仍需重新完整读
+      if (call.name === 'fs.patch' && result.ok && Array.isArray(result.data?.ops)) {
+        for (const op of result.data.ops as Array<{ path?: string; to?: string }>) {
+          const rel = op.to ?? op.path;
+          if (!rel) continue;
+          try {
+            const abs = resolve(workspace, rel);
+            const info = statSync(abs);
+            state.fileState.set(abs, { mtimeMs: info.mtimeMs, size: info.size, readAt: now(), full: false });
+          } catch {
+            // 删除类操作或路径不存在：忽略
+          }
+        }
       }
       this.collectArtifacts(call.name, args, result.data);
       this.trace(task, 'tool.result', call.name, truncate(result.output, 3000), {
@@ -392,7 +628,7 @@ export class Worker {
   }
 
   private collectArtifacts(tool: string, args: Record<string, unknown>, data?: Record<string, unknown>): void {
-    if (tool === 'fs.write' && typeof args.path === 'string') {
+    if ((tool === 'fs.write' || tool === 'fs.edit') && typeof args.path === 'string') {
       this.artifacts.push({ kind: 'file', title: args.path, ref: args.path });
     }
     if (tool === 'fs.patch' && Array.isArray(data?.ops)) {
@@ -418,21 +654,40 @@ export class Worker {
     tool: string,
     args: Record<string, unknown>,
     decision: PolicyDecision,
-  ): Promise<boolean> {
+  ): Promise<HumanDecision> {
+    return this.requestHuman(
+      task,
+      {
+        tool,
+        args: redact(args),
+        risk: decision.risk,
+        summary: summarizeAction({ tool, args }),
+      },
+      { title: '等待确认', reason: decision.reason },
+    );
+  }
+
+  /** 统一的人类交互：策略审批 / 计划审批 / ask.user 都走这里，暂停任务并等待回答 */
+  private requestHuman(
+    task: Task,
+    action: Approval['action'],
+    opts: { title: string; reason: string },
+  ): Promise<HumanDecision> {
     const approval: Approval = {
       id: id('apr'),
       taskId: task.id,
       workerId: this.id,
-      action: { tool, args: redact(args), risk: decision.risk, summary: summarizeAction({ tool, args }) },
-      decision,
+      action,
+      decision: { verdict: 'ask', risk: action.risk ?? 'medium', reason: opts.reason },
       state: 'pending',
       requestedAt: now(),
     };
 
     this.deps.store.write('approval.created', approval);
-    this.trace(task, 'approval.requested', '等待确认', `${decision.reason}\n${approval.action.summary}`, {
+    this.trace(task, 'approval.requested', opts.title, `${opts.reason}\n${action.summary}`, {
       approvalId: approval.id,
-      risk: decision.risk,
+      risk: action.risk,
+      tool: action.tool,
     });
     this.patchTask(task.id, { state: 'waiting_approval' });
     this.pauseStart = now();
@@ -451,31 +706,31 @@ export class Worker {
             note: decision.note,
           });
           this.patchTask(task.id, { state: 'running' });
-          return decision.approved;
+          return { approved: decision.approved, note: decision.note };
         })
         .catch(() => {
           this.resumeClock();
           this.patchTask(task.id, { state: 'running' });
-          return false;
+          return { approved: false };
         });
     }
 
-    return new Promise<boolean>((resolve) => {
+    return new Promise<HumanDecision>((resolve) => {
       // 等人审批期间必须继续心跳：否则看门狗会把「正在等人类」误判成「卡死」
       const beat = setInterval(() => this.patchWorker({ heartbeatAt: now() }), 15_000);
       beat.unref?.();
 
-      const done = (ok: boolean) => {
+      const done = (decision: HumanDecision) => {
         clearInterval(beat);
         this.resumeClock();
-        resolve(ok);
+        resolve(decision);
       };
 
       this.waiters.set(approval.id, { resolve: done });
       this.abort!.signal.addEventListener(
         'abort',
         () => {
-          if (this.waiters.delete(approval.id)) done(false);
+          if (this.waiters.delete(approval.id)) done({ approved: false });
         },
         { once: true },
       );
@@ -506,12 +761,15 @@ export class Worker {
     if (approval) {
       const task = this.deps.store.tasks.get(approval.taskId);
       if (task) {
-        this.trace(task, 'approval.resolved', approved ? '已放行' : '已拒绝', note ?? `${by} ${approved ? '同意' : '拒绝'}了该动作`);
+        let title = approved ? '已放行' : '已拒绝';
+        if (approval.action.tool === 'ask.user') title = approved ? '已回答' : '已跳过';
+        if (approval.action.tool === 'plan.exit') title = approved ? '已批准计划' : '已驳回计划';
+        this.trace(task, 'approval.resolved', title, note ?? `${by} ${approved ? '同意' : '拒绝'}了该动作`);
         if (task.state === 'waiting_approval') this.patchTask(task.id, { state: 'running' });
       }
     }
 
-    waiter.resolve(approved);
+    waiter.resolve({ approved, note });
     return true;
   }
 
@@ -519,7 +777,7 @@ export class Worker {
     if (system) this.systemAbort = true;
     log(this.name, `⏹ ${reason}`, COLORS.yellow);
     this.abort?.abort();
-    for (const [, w] of this.waiters) w.resolve(false);
+    for (const [, w] of this.waiters) w.resolve({ approved: false });
     this.waiters.clear();
   }
 

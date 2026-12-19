@@ -19,7 +19,20 @@ import type { ToolRegistry } from '../tools/registry.js';
  * - 每步 token 用量逐条回传记账（kind=subagent），不是「免费调用」。
  */
 
-export const SUBAGENT_READ_TOOLS = ['fs.read', 'fs.list', 'fs.search', 'web.search', 'web.fetch', 'skill.list', 'skill.read'];
+export const SUBAGENT_READ_TOOLS = [
+  'fs.read',
+  'fs.list',
+  'fs.search',
+  'git.status',
+  'git.diff',
+  'web.search',
+  'web.fetch',
+  'skill.list',
+  'skill.read',
+  'office.read',
+  'asr.status',
+  'computer.screen',
+];
 export const SUBAGENT_WRITE_TOOLS = ['fs.write', 'fs.patch'];
 
 export interface SubagentRunOptions {
@@ -28,6 +41,8 @@ export interface SubagentRunOptions {
   tools: Tool[];
   workspace: string;
   fsProfile?: FsProfile;
+  /** general：普通执行子 Agent；explore：只读探索代理（只回结论与证据） */
+  kind?: 'general' | 'explore';
   /** 主任务的一句话背景（任务标题 / 目标），帮子 Agent 对齐上下文 */
   context?: string;
   maxSteps?: number;
@@ -47,14 +62,26 @@ export interface SubagentRunResult {
 
 export const SUBAGENT_HARD_MAX_STEPS = 24;
 
-export function subagentSystemPrompt(workspace: string, fsProfile: FsProfile = 'workspace-write', context?: string): string {
+export function subagentSystemPrompt(
+  workspace: string,
+  fsProfile: FsProfile = 'workspace-write',
+  context?: string,
+  kind: 'general' | 'explore' = 'general',
+): string {
   return [
-    '你是主 Agent 派出来的子 Agent，只负责完成交给你的这一段任务。',
+    kind === 'explore'
+      ? '你是主 Agent 派出来的探索型子 Agent：只读调研代码与资料，把结论和证据带回去，不修改任何文件。'
+      : '你是主 Agent 派出来的子 Agent，只负责完成交给你的这一段任务。',
     context ? `主任务背景：${context}` : '',
     `工作目录：${workspace}；文件访问档位：${fsProfile}。`,
     '工作方式：',
-    '- 直接动手做事（读文件、搜资料、必要时改文件），不要反问，不要在开头复述任务。',
-    '- 结论先行，带证据：文件路径、关键行、命令输出摘要。不要贴大段原文。',
+    kind === 'explore'
+      ? '- 先定位再读：用 fs.list / fs.search / fs.read 快速缩小范围，不要漫无目的地逐文件读。'
+      : '- 直接动手做事（读文件、搜资料、必要时改文件），不要反问，不要在开头复述任务。',
+    kind === 'explore'
+      ? '- 只读：不要尝试写入、执行命令或修改任何东西；需要改文件的结论请交给主 Agent。'
+      : '- 改已有文件前必须先 fs.read，局部修改优先 fs.edit。',
+    '- 结论先行，带证据：文件路径、关键行号、关键片段/命令输出摘要。不要贴大段原文。',
     '- 你不能再把任务转交给别的 Agent；做完即止，不要顺手扩大范围。',
     '- 确实做不到时，直接说卡在哪里、试过什么、需要主 Agent 补什么。',
   ]
@@ -67,8 +94,13 @@ export function pickSubagentTools(
   registry: ToolRegistry,
   requested: string[] | undefined,
   fsProfile: FsProfile = 'workspace-write',
+  opts: { readOnlyOnly?: boolean } = {},
 ): { tools: Tool[]; ignored: string[] } {
-  const allowed = new Set([...SUBAGENT_READ_TOOLS, ...(fsProfile === 'read-only' ? [] : SUBAGENT_WRITE_TOOLS)]);
+  const effectiveProfile: FsProfile = opts.readOnlyOnly ? 'read-only' : fsProfile;
+  const allowed = new Set([
+    ...SUBAGENT_READ_TOOLS,
+    ...(effectiveProfile === 'read-only' ? [] : SUBAGENT_WRITE_TOOLS),
+  ]);
   const names: string[] = [];
   const ignored: string[] = [];
   if (requested && requested.length) {
@@ -82,9 +114,18 @@ export function pickSubagentTools(
         ignored.push(n);
         continue;
       }
+      if (opts.readOnlyOnly) {
+        // 探索代理 / 计划模式：只读是硬边界，点名了写工具也不给
+        if (!SUBAGENT_READ_TOOLS.includes(n)) {
+          ignored.push(n);
+          continue;
+        }
+        names.push(n);
+        continue;
+      }
       if (!allowed.has(n)) {
         // 没在白名单里的（git.push / shell.run / github.* / office.* 等）需要主 Agent 显式点名；
-        // 走到这里说明已经点名了？——不：requested 本身就是显式点名，所以只要注册表里有就放行。
+        // requested 本身就是显式点名，所以只要注册表里有就放行。
         names.push(n);
         continue;
       }
@@ -116,19 +157,32 @@ export function sumUsage(a: ChatUsage, b: ChatUsage): ChatUsage {
 
 const EMPTY_USAGE: ChatUsage = { promptTokens: 0, completionTokens: 0, cacheReadTokens: 0, cacheWriteTokens: 0 };
 
-function toolCtx(base: { workspace: string; fsProfile?: FsProfile; signal: AbortSignal }, report: (t: string) => void): () => ToolContext {
-  // 子 Agent 没有 Task 记录（不落 store、不占 worker），工具里只用到 workspace / signal / fsProfile / report
+function toolCtx(
+  base: { workspace: string; fsProfile?: FsProfile; signal: AbortSignal; planMode?: boolean },
+  report: (t: string) => void,
+): () => ToolContext {
+  // 子 Agent 没有 Task 记录（不落 store、不占 worker），工具里只用到 workspace / signal / fsProfile / fileState / report
   const fakeTask = { id: 'subagent', title: 'subagent' } as unknown as ToolContext['task'];
-  return () => ({ task: fakeTask, workspace: base.workspace, signal: base.signal, fsProfile: base.fsProfile, report });
+  const fileState = new Map();
+  return () => ({
+    task: fakeTask,
+    workspace: base.workspace,
+    signal: base.signal,
+    fsProfile: base.fsProfile,
+    planMode: base.planMode,
+    fileState,
+    report,
+  });
 }
 
 export async function runSubagent(opts: SubagentRunOptions): Promise<SubagentRunResult> {
-  const maxSteps = Math.max(1, Math.min(SUBAGENT_HARD_MAX_STEPS, opts.maxSteps ?? 8));
+  const kind = opts.kind ?? 'general';
+  const maxSteps = Math.max(1, Math.min(SUBAGENT_HARD_MAX_STEPS, opts.maxSteps ?? (kind === 'explore' ? 6 : 8)));
   const usage: ChatUsage = { ...EMPTY_USAGE };
   const toolsUsed: string[] = [];
   const schemas: ToolSchema[] = opts.tools.map((t) => t.schema);
   const messages: ChatMessage[] = [
-    { role: 'system', content: subagentSystemPrompt(opts.workspace, opts.fsProfile, opts.context) },
+    { role: 'system', content: subagentSystemPrompt(opts.workspace, opts.fsProfile, opts.context, kind) },
     { role: 'user', content: opts.prompt },
   ];
 
@@ -137,6 +191,7 @@ export async function runSubagent(opts: SubagentRunOptions): Promise<SubagentRun
       workspace: opts.workspace,
       fsProfile: opts.fsProfile,
       signal: opts.signal ?? new AbortController().signal,
+      planMode: kind === 'explore' || opts.fsProfile === 'read-only',
     },
     (text) => opts.onProgress?.(text),
   );

@@ -55,10 +55,17 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
         '适合：大批量检索/阅读、独立的改造或验证、可并行拆分的调研——中间几十步的试错不会占用你的上下文。' +
         'model 参数选子 Agent 用哪个模型：填「连接id/模型」或「provider/模型」（例如 deepseek/deepseek-chat），' +
         '留空则用默认子 Agent 模型。可用模型清单见系统提示的「子 Agent 可选模型」。' +
+        'type: "explore" 是只读探索代理：只读代码/资料并返回结论与证据，不修改文件，适合大范围检索与代码问答；' +
+        '默认 general 用于独立实现、改造或验证任务。计划模式下只能派 explore。' +
         '简单的单步操作（读一个文件、改一处）不要派，自己直接做更快。',
       parameters: {
         type: 'object',
         properties: {
+          type: {
+            type: 'string',
+            enum: ['general', 'explore'],
+            description: '子 Agent 类型：general（默认，可读写）或 explore（只读探索，推荐检索/读代码用）',
+          },
           prompt: {
             type: 'string',
             description: '交给子 Agent 的完整任务说明：要做什么、范围、验收标准、输出格式。它看不到你的对话，必须自包含。',
@@ -99,11 +106,17 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
       const requested = Array.isArray(args.tools)
         ? (args.tools as unknown[]).map((t) => String(t)).filter(Boolean)
         : undefined;
-      const maxSteps = argNumber(args, 'maxSteps', 8);
+      const requestedType = argString(args, 'type').trim().toLowerCase();
+      const kind: 'general' | 'explore' = requestedType === 'explore' ? 'explore' : 'general';
+      const readOnlyOnly = kind === 'explore' || ctx.planMode === true;
+      const effectiveProfile = readOnlyOnly ? 'read-only' : ctx.fsProfile;
+      const maxSteps = argNumber(args, 'maxSteps', kind === 'explore' ? 6 : 8);
 
       // 每步子 Agent 思考不流式进主 SSE（避免两路输出混在一起），只回传进度与最终结论
-      const { tools, ignored } = pickSubagentTools(opts.registry(), requested, ctx.fsProfile);
-      ctx.report(`派给子 Agent（${handle.label}），最多 ${Math.min(24, Math.max(1, Math.round(maxSteps)))} 步`);
+      const { tools, ignored } = pickSubagentTools(opts.registry(), requested, effectiveProfile, { readOnlyOnly });
+      ctx.report(
+        `派给${kind === 'explore' ? '探索型' : ''}子 Agent（${handle.label}，${readOnlyOnly ? '只读' : '可写'}），最多 ${Math.min(24, Math.max(1, Math.round(maxSteps)))} 步`,
+      );
 
       try {
         const result = await runSubagent({
@@ -111,7 +124,8 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
           provider: handle.provider,
           tools,
           workspace: ctx.workspace,
-          fsProfile: ctx.fsProfile,
+          fsProfile: effectiveProfile,
+          kind,
           context: argString(args, 'context').trim() || `${ctx.task.title}：${ctx.task.goal}`,
           maxSteps,
           signal: ctx.signal,
@@ -137,6 +151,7 @@ export function createDelegateTool(opts: DelegateToolOptions): Tool {
           data: {
             model: handle.ref,
             provider: handle.providerId,
+            type: kind,
             steps: result.steps,
             finish: result.finish,
             usage: result.usage,

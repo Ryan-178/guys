@@ -1,5 +1,6 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
-import { basename, dirname, isAbsolute, relative, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
+import { homedir } from 'node:os';
 import type {
   Approval,
   ChannelKind,
@@ -55,14 +56,18 @@ import { LocalAsr, localAsrConfigFromEnv } from './voice/local-asr.js';
 import { Scheduler } from './runtime/scheduler.js';
 import { Watchdog } from './runtime/watchdog.js';
 import { clusterWorkspace, workspaceOf, workspacePath } from './runtime/workspace.js';
-import { snapshotWorkspace } from './runtime/versioning.js';
+import { firstSnapshot, listSnapshots, rollbackTo, snapshotWorkspace } from './runtime/versioning.js';
 import { RepoRegistry } from './runtime/repos.js';
 import { CatalogStore } from './kernel/catalog.js';
 import { McpRegistry } from './tools/mcp.js';
 import { HookRunner } from './kernel/hooks.js';
 import { ExecPolicyStore } from './kernel/execpolicy.js';
+import { PermissionStore, deriveAllowRule } from './kernel/permissions.js';
 import { TenantRegistry } from './server/tenants.js';
 import { expandSlash, loadCommands } from './kernel/commands.js';
+import { BUILTIN_COMMANDS, BUILTIN_COMMAND_NAMES, builtinHelpText, parseBuiltinCommand } from './kernel/builtin-commands.js';
+import { instructionSources, projectInstructions } from './agent/context.js';
+import { summarizeWithModel } from './agent/compact.js';
 import type { SlashCommand } from './kernel/commands.js';
 import { setPriceResolver } from './kernel/pricing.js';
 import { UsageLedger } from './kernel/usage.js';
@@ -118,6 +123,14 @@ export type HumanResult =
   | { state: 'pending'; approvalId: string; reason: string }
   | { state: 'denied'; reason: string };
 
+export interface BuiltinResult {
+  handled: boolean;
+  title?: string;
+  notice?: string;
+  conversation?: Conversation;
+  tasks?: Task[];
+}
+
 /**
  * Orchestrator：把内核零件装成一台机器。
  * 对外只暴露几件事 —— 投递、审批、取消、查状态，以及运行期开关（模型 / 思考 / Research）。
@@ -144,6 +157,8 @@ export class Orchestrator {
   readonly hooks: HookRunner;
   /** 命令前缀规则（execpolicy），存 <dataDir>/execpolicy.json */
   readonly execPolicy: ExecPolicyStore;
+  /** 权限规则（allow / ask / deny），用户级存 settings.json，项目级存 <workspace>/.guys/settings.json */
+  readonly permissions: PermissionStore;
   /** 子 Agent 的 provider 缓存：key 含连接 updatedAt / 模型，连接一改就自然失效 */
   private readonly subproviderCache = new Map<string, ModelProvider>();
   readonly tenants: TenantRegistry;
@@ -193,6 +208,7 @@ export class Orchestrator {
     this.mcp = new McpRegistry(this.config.dataDir);
     this.hooks = new HookRunner(this.config.dataDir);
     this.execPolicy = new ExecPolicyStore(this.config.dataDir);
+    this.permissions = new PermissionStore(this.config.dataDir);
     this.tenants = new TenantRegistry(this.config.dataDir);
     // 计价优先走 models.dev 目录，缺项再掉回本地表
     setPriceResolver((provider, model) => {
@@ -210,7 +226,7 @@ export class Orchestrator {
 
     this.embedder = new Embedder(() => embedConfigFromEnv(this.config.provider));
     this.memory = new Memory(this.config.dataDir, this.embedder);
-    this.policy = new Policy(this.config.autonomy, this.execPolicy);
+    this.policy = new Policy(this.config.autonomy, this.execPolicy, this.permissions);
     this.sandbox = new Sandbox(() => sandboxLimits(this.config));
     if (this.config.nodesEnabled) this.nodes = new NodeRegistry(this.config.nodeToken);
 
@@ -313,6 +329,7 @@ export class Orchestrator {
       skillsSummary: () => this.skills.promptSummary(),
       fsProfile: () => this.config.fsProfile,
       subagentModels: () => this.subagentModelsPrompt(),
+      memory: async (query: string) => (await this.memory.recallSemantic(query)).map((f) => f.text),
       background: this.background,
       computer: () =>
         this.config.computer.enabled
@@ -472,7 +489,10 @@ export class Orchestrator {
     // 每轮结束给工作区打一个快照：模型这一轮动了什么有据可查，改坏了能回到上一轮
     try {
       const dir = workspaceOf(this.config.dataDir, task);
-      snapshotWorkspace(dir, `round ${task.attempts + 1}: ${task.title}`);
+      const snap = snapshotWorkspace(dir, `round ${task.attempts + 1} [${task.id.slice(-6)}]: ${task.title}`);
+      if (snap) {
+        this.store.write('task.updated', { id: task.id, snapshot: { sha: snap.sha, at: snap.at }, updatedAt: now() });
+      }
     } catch {
       // 版本化是增强能力，失败不影响任务结论
     }
@@ -550,14 +570,21 @@ export class Orchestrator {
     return loadCommands({
       dataDir: this.config.dataDir,
       repoRoots: this.repos.list().map((r) => r.path),
-    });
+    }).filter((c) => !BUILTIN_COMMAND_NAMES.has(c.name));
   }
 
   async submit(text: string, opts: Partial<InboundEvent> = {}): Promise<Task[]> {
+    const meta: Record<string, unknown> = { ...(opts.meta ?? {}) };
+    // 直接调 submit('/plan ...') 也支持（服务端会先走 executeBuiltin，这里兜底 CLI/测试入口）
+    const directBuiltin = parseBuiltinCommand(text);
+    if (directBuiltin?.name === 'plan') {
+      if (!directBuiltin.args) throw new Error('用法：/plan <要实现的目标>');
+      meta.planMode = true;
+      text = directBuiltin.args;
+    }
     // /review 这类命令在入口处就展开成完整提示词，模型看到的是展开结果，
     // 而不是一个它不认识的斜杠。命令信息留在 meta 里，审计还能追到"用的是哪条命令"。
     const expanded = expandSlash(text, this.slashCommands());
-    const meta: Record<string, unknown> = { ...(opts.meta ?? {}) };
     if (expanded.command) meta.command = expanded.command.name;
     const channel = opts.channel ?? 'http';
 
@@ -631,15 +658,25 @@ export class Orchestrator {
 
   /** 把前几轮的用户请求与结论压成一段上文（给 Router 与 Worker 理解追问用） */
   conversationHistory(conv: Conversation, maxChars = 8000): string {
-    const turns = this.store.tasksOfConversation(conv.id);
+    const all = this.store.tasksOfConversation(conv.id);
+    const from = conv.summary ? Math.max(0, Math.min(conv.summaryThrough ?? 0, all.length)) : 0;
     const parts: string[] = [];
-    for (let i = 0; i < turns.length; i++) {
-      const t = turns[i]!;
+    if (conv.summary) parts.push(`【此前会话摘要（系统压缩，覆盖前 ${from} 轮）】\n${conv.summary}`);
+    for (let i = from; i < all.length; i++) {
+      const t = all[i]!;
       const conclusion = t.result?.digest ?? t.error ?? (t.state === 'running' || t.state === 'queued' ? '（这一轮还没结束）' : '');
       parts.push(`【第 ${i + 1} 轮】用户：${t.goal.slice(0, 600)}${conclusion ? `\n结论：${conclusion.slice(0, 1200)}` : ''}`);
     }
     let text = parts.join('\n---\n');
-    if (text.length > maxChars) text = text.slice(-maxChars);
+    if (text.length > maxChars) {
+      if (conv.summary) {
+        const head = conv.summary.slice(0, Math.max(0, maxChars - 2000));
+        const tailBudget = Math.max(0, maxChars - head.length - 80);
+        text = `【此前会话摘要（部分）】\n${head}\n…\n${text.slice(-tailBudget)}`;
+      } else {
+        text = text.slice(-maxChars);
+      }
+    }
     return text;
   }
 
@@ -703,6 +740,295 @@ export class Orchestrator {
       }
       if (!task.conversationId) this.store.write('task.updated', { id: task.id, conversationId: convId });
     }
+  }
+
+  /* --------------------------- 内置斜杠命令 --------------------------- */
+
+  /** 内置命令由这里直接执行（不发给模型、不消耗 token）；返回 handled=false 表示不是内置命令 */
+  async executeBuiltin(text: string, opts: Partial<InboundEvent> = {}): Promise<BuiltinResult> {
+    const parsed = parseBuiltinCommand(text);
+    if (!parsed) return { handled: false };
+    const { name, args } = parsed;
+    const convId = typeof opts.meta?.conversationId === 'string' && opts.meta.conversationId ? opts.meta.conversationId : undefined;
+    const conv = convId ? this.store.conversations.get(convId) : undefined;
+    const meta = { ...(opts.meta ?? {}) };
+
+    switch (name) {
+      case 'plan': {
+        if (!args) return { handled: true, title: '计划模式', notice: '用法：`/plan <要实现的目标>`。模型会先只读探索、提交实施计划，经你批准后再动手。' };
+        const tasks = await this.submit(args, { ...opts, meta: { ...meta, planMode: true } });
+        const conversation = tasks[0]?.conversationId ? this.store.conversations.get(tasks[0].conversationId) : conv;
+        return {
+          handled: true,
+          tasks,
+          conversation,
+          title: '计划模式',
+          notice: '已进入计划模式：模型只读探索并提交实施计划，经你批准后才会开始改动。',
+        };
+      }
+      case 'init': {
+        const goal =
+          '先只读探索当前工作区，然后创建或更新工作区的 GUYS.md：简洁记录项目结构、构建/测试/运行命令、关键代码约定、容易踩的坑。' +
+          '不要贴大段源码，不要写空话；文件不存在就新建，已有内容就保留仍然正确的部分并补齐缺项。';
+        const tasks = await this.submit(goal, { ...opts, meta });
+        const conversation = tasks[0]?.conversationId ? this.store.conversations.get(tasks[0].conversationId) : conv;
+        return { handled: true, tasks, conversation, title: '初始化项目约定', notice: '开始分析工作区并生成/更新 GUYS.md…' };
+      }
+      case 'compact':
+        return this.builtinCompact(conv, args);
+      case 'context':
+        return { handled: true, title: '上下文占用', notice: this.contextReport(conv) };
+      case 'memory':
+        return this.builtinMemory(conv, args);
+      case 'rewind':
+        return this.builtinRewind(conv, args);
+      case 'permissions':
+        return this.builtinPermissions(conv, args);
+      case 'help': {
+        const custom = this.slashCommands().map((c) => ({
+          name: c.name,
+          description: c.description,
+          argumentHint: c.argumentHint,
+        }));
+        return { handled: true, title: '命令帮助', notice: builtinHelpText(custom) };
+      }
+      default:
+        return { handled: false };
+    }
+  }
+
+  private async builtinCompact(conv: Conversation | undefined, instruction: string): Promise<BuiltinResult> {
+    if (!conv) return { handled: true, title: '压缩会话', notice: '当前还没有会话可压缩。先发一条消息创建会话，再使用 `/compact`。' };
+    const turns = this.store.tasksOfConversation(conv.id);
+    if (!turns.length) return { handled: true, title: '压缩会话', conversation: conv, notice: '这个会话还没有可压缩的轮次。' };
+    const active = turns.find((t) => ['queued', 'running', 'waiting_approval'].includes(t.state));
+    if (active) return { handled: true, title: '压缩会话', conversation: conv, notice: '会话里还有任务在运行，等它结束再 `/compact`。' };
+    const through = conv.summary ? Math.min(conv.summaryThrough ?? 0, turns.length) : 0;
+    if (conv.summary && through >= turns.length) {
+      return { handled: true, title: '压缩会话', conversation: conv, notice: `当前摘要已覆盖全部 ${turns.length} 轮，没有新的对话需要压缩。` };
+    }
+    const parts: string[] = [];
+    if (conv.summary) parts.push(`【已有摘要（覆盖前 ${through} 轮）】\n${conv.summary}`);
+    for (let i = through; i < turns.length; i++) {
+      const t = turns[i]!;
+      const conclusion = t.result?.digest ?? t.error ?? `（状态：${t.state}）`;
+      const files = (t.result?.artifacts ?? []).slice(0, 8).map((a) => a.ref).join('、');
+      parts.push(
+        `【第 ${i + 1} 轮】\n用户：${t.goal.slice(0, 1200)}\n结论：${conclusion.slice(0, 2000)}${files ? `\n涉及文件：${files}` : ''}`,
+      );
+    }
+    const res = await summarizeWithModel(this.provider, parts.join('\n\n'), {
+      instruction:
+        instruction ||
+        '这是多轮会话的滚动压缩：保持时间顺序，保留用户目标与偏好、已确认的结论、涉及文件与未完成事项；不要编造。',
+    });
+    if (!res.ok) return { handled: true, title: '压缩失败', conversation: conv, notice: `压缩失败：${res.error ?? '未知错误'}` };
+    if (res.usage) {
+      this.usage.record({
+        kind: 'other',
+        provider: this.provider.name,
+        model: this.provider.model,
+        usage: res.usage,
+        connectionId: this.config.connectionId,
+      });
+    }
+    const next: Conversation = {
+      ...conv,
+      summary: res.text,
+      summaryThrough: turns.length,
+      updatedAt: now(),
+    };
+    this.store.write('conversation.updated', next);
+    return {
+      handled: true,
+      title: '会话已压缩',
+      conversation: next,
+      notice: `已把前 ${turns.length} 轮会话压成 ${res.text.length} 字滚动摘要；之后每一轮只注入摘要 + 新对话。\n\n${res.text}`,
+    };
+  }
+
+  private contextReport(conv?: Conversation): string {
+    const window = this.contextWindowFor(this.config.provider, this.config.model);
+    const lines = [
+      '## 当前模型',
+      `- ${this.provider.name} / ${this.provider.model}`,
+      `- 上下文窗口：${window.toLocaleString()} tokens`,
+      `- 自动压缩阈值：约 ${Math.round(window * 0.78).toLocaleString()} tokens（超过后先折叠旧工具输出，再做模型摘要压缩）`,
+    ];
+    if (!conv) {
+      lines.push('', '当前没有选中会话（发送任意消息后会创建会话）。');
+      return lines.join('\n');
+    }
+    const turns = this.store.tasksOfConversation(conv.id);
+    const latest = [...turns].reverse().find((t) => t.usage?.contextTokens);
+    const used = latest?.usage.contextTokens ?? 0;
+    const pct = window > 0 ? Math.round((used / window) * 1000) / 10 : 0;
+    lines.push(
+      '',
+      '## 当前会话',
+      `- 标题：${conv.title}`,
+      `- 轮次：${turns.length} 轮`,
+      `- 会话摘要：${conv.summary ? `有（${conv.summary.length} 字，覆盖前 ${conv.summaryThrough ?? 0} 轮）` : '无（可用 /compact 生成）'}`,
+      `- 最近一次任务带入上下文：${used.toLocaleString()} tokens（约 ${pct}%）`,
+      `- 历史注入上限：约 8000 字符（当前 ${this.conversationHistory(conv, 8000).length} 字符）`,
+      `- 工作区：${conv.workspace}`,
+      `- 可用工具：${this.tools.names().length} 个（计划模式下只暴露只读子集）`,
+    );
+    return lines.join('\n');
+  }
+
+  private builtinMemory(conv: Conversation | undefined, args: string): BuiltinResult {
+    const trimmed = args.trim();
+    if (trimmed.startsWith('--user')) {
+      const content = trimmed.slice('--user'.length).trim();
+      if (!content) return { handled: true, title: '记忆', notice: '用法：`/memory --user <要长期记住的话>`' };
+      const file = join(homedir(), '.guys', 'GUYS.md');
+      const line = `- ${content.slice(0, 1000)}`;
+      const prev = existsSync(file) ? readFileSync(file, 'utf8') : '# Guys 用户级记忆\n';
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, `${prev.trimEnd()}\n${line}\n`, 'utf8');
+      return { handled: true, title: '记忆已保存', notice: `已写入用户级记忆：${file}\n${line}` };
+    }
+    if (trimmed) {
+      if (!conv) return { handled: true, title: '记忆', notice: '还没有会话工作区。请先发一条消息创建会话，或使用 `/memory --user <内容>` 写入用户级记忆。' };
+      const file = join(conv.workspace, 'GUYS.md');
+      const line = `- ${trimmed.slice(0, 1000)}`;
+      const prev = existsSync(file) ? readFileSync(file, 'utf8') : '# GUYS.md\n\n## 项目记忆\n';
+      mkdirSync(dirname(file), { recursive: true });
+      writeFileSync(file, `${prev.trimEnd()}\n${line}\n`, 'utf8');
+      return { handled: true, title: '记忆已保存', notice: `已写入项目记忆：${file}\n${line}` };
+    }
+    const files = conv ? instructionSources(conv.workspace) : [join(homedir(), '.guys', 'GUYS.md')].filter((f) => existsSync(f));
+    const lines = ['## 指令 / 记忆文件', ''];
+    if (files.length) {
+      for (const f of files) {
+        try {
+          const text = readFileSync(f, 'utf8');
+          lines.push(`- ${f}（${text.length} 字符）`);
+        } catch {
+          lines.push(`- ${f}（读取失败）`);
+        }
+      }
+    } else {
+      lines.push('- （暂无 GUYS.md / AGENTS.md / CLAUDE.md）');
+    }
+    const facts = this.memory.all();
+    lines.push('', `## 自动抽取的长期记忆（${facts.length} 条）`, '');
+    if (facts.length) for (const f of facts.slice(-12)) lines.push(`- ${f}`);
+    else lines.push('- （暂无）');
+    lines.push('', '写入：`/memory <项目记忆>` 或 `/memory --user <跨项目偏好>`');
+    return { handled: true, title: '记忆', notice: lines.join('\n') };
+  }
+
+  private builtinRewind(conv: Conversation | undefined, args: string): BuiltinResult {
+    if (!conv) return { handled: true, title: '回退', notice: '当前没有会话可回退。请在具体会话里使用 `/rewind`。' };
+    const turns = this.store.tasksOfConversation(conv.id);
+    if (!turns.length) return { handled: true, title: '回退', conversation: conv, notice: '这个会话还没有轮次。' };
+    const arg = args.trim();
+    if (!arg || arg === 'list') {
+      const lines = ['## 可回退的检查点', '', '- `/rewind 0` — 回到会话开始前（第一轮之前）'];
+      for (let i = 0; i < turns.length; i++) {
+        const t = turns[i]!;
+        const snap = t.snapshot?.sha ? t.snapshot.sha.slice(0, 8) : '无快照';
+        lines.push(`- \`/rewind ${i + 1}\` — 回到第 ${i + 1} 轮结束（${t.title}，快照 ${snap}）`);
+      }
+      lines.push('', '回退会移除所选轮次之后的对话，并把工作区恢复到对应快照；回退本身也会留一条快照，之后还能再退回。');
+      return { handled: true, title: '回退到某一轮', conversation: conv, notice: lines.join('\n') };
+    }
+    const n = Number(arg);
+    if (!Number.isInteger(n) || n < 0 || n >= turns.length) {
+      return {
+        handled: true,
+        title: '回退',
+        conversation: conv,
+        notice: `轮次必须是 0~${turns.length - 1} 的整数（当前共 ${turns.length} 轮；输入 \`/rewind\` 可查看检查点列表）。`,
+      };
+    }
+    const active = turns.find((t) => ['queued', 'running', 'waiting_approval'].includes(t.state));
+    if (active) return { handled: true, title: '回退', conversation: conv, notice: '会话里还有任务在运行，等它结束或先停止再回退。' };
+    const target = n === 0 ? turns[0]?.workspace ?? conv.workspace : turns[n - 1]!.workspace ?? conv.workspace;
+    const dir = target || conv.workspace;
+    let sha: string | undefined;
+    if (n === 0) {
+      sha = firstSnapshot(dir)?.sha ?? listSnapshots(dir, 50).pop()?.sha;
+    } else {
+      const t = turns[n - 1]!;
+      sha = t.snapshot?.sha ?? listSnapshots(dir, 100).find((snap) => snap.message.includes(`[${t.id.slice(-6)}]`))?.sha;
+    }
+    if (!sha) {
+      return { handled: true, title: '回退', conversation: conv, notice: `第 ${n === 0 ? '0' : n} 轮没有可用的工作区快照，无法回退。` };
+    }
+    const rolled = rollbackTo(dir, sha);
+    if (!rolled.ok) return { handled: true, title: '回退失败', conversation: conv, notice: `回退失败：${rolled.error}` };
+    const keepIds = turns.slice(0, n).map((t) => t.id);
+    const removed = turns.length - n;
+    const keepSummary = Boolean(conv.summary && (conv.summaryThrough ?? 0) <= n);
+    const next: Conversation = {
+      ...conv,
+      turns: keepIds,
+      summary: keepSummary ? conv.summary : undefined,
+      summaryThrough: keepSummary ? conv.summaryThrough : undefined,
+      updatedAt: now(),
+    };
+    this.store.write('conversation.updated', next);
+    return {
+      handled: true,
+      title: '已回退',
+      conversation: next,
+      notice: `已回退到第 ${n} 轮${n === 0 ? '之前' : '结束'}：移除后续 ${removed} 轮对话，工作区恢复到快照 ${sha.slice(0, 8)}（回退提交 ${rolled.restoreSha.slice(0, 8)}）。`,
+    };
+  }
+
+  private builtinPermissions(conv: Conversation | undefined, args: string): BuiltinResult {
+    const workspace = conv?.workspace;
+    const arg = args.trim();
+    const removeMatch = arg.match(/^(?:remove|rm)\s+(allow|ask|deny)\s+([\s\S]+)$/i);
+    const addMatch = arg.match(/^(allow|ask|deny)\s+([\s\S]+)$/i);
+    if (removeMatch) {
+      const behavior = removeMatch[1]!.toLowerCase() as 'allow' | 'ask' | 'deny';
+      const ok = this.permissions.remove(behavior, removeMatch[2]!.trim(), { scope: 'user' });
+      return { handled: true, title: '权限规则', notice: ok ? `已删除规则：${behavior} ${removeMatch[2]!.trim()}` : '没有找到这条规则。' };
+    }
+    if (addMatch) {
+      const behavior = addMatch[1]!.toLowerCase() as 'allow' | 'ask' | 'deny';
+      const res = this.permissions.add(behavior, addMatch[2]!.trim(), { scope: 'user' });
+      return {
+        handled: true,
+        title: '权限规则',
+        notice: res.ok ? `已添加规则：${behavior} ${res.rule}` : `添加失败：${res.error ?? '规则不合法'}`,
+      };
+    }
+    if (arg) {
+      return {
+        handled: true,
+        title: '权限规则',
+        notice: '用法：`/permissions` 查看；`/permissions allow|ask|deny <规则>` 添加；`/permissions remove <allow|ask|deny> <规则>` 删除。\n例：`/permissions allow shell.run(npm test *)`、`/permissions deny fs.write(.env)`',
+      };
+    }
+    const entries = this.permissions.entries(workspace);
+    const lines = ['## 权限规则（优先级：deny > ask > allow）', ''];
+    for (const behavior of ['deny', 'ask', 'allow'] as const) {
+      const list = entries.filter((e) => e.behavior === behavior);
+      lines.push(`### ${behavior}（${list.length}）`);
+      if (!list.length) lines.push('- （空）');
+      for (const e of list) lines.push(`- ${e.rule}  · ${e.source === 'project' ? '项目级' : '用户级'}`);
+      lines.push('');
+    }
+    lines.push('规则写法：`工具名` 或 `工具名(内容)`；shell 命令按前缀匹配，文件按路径 glob 匹配。');
+    return { handled: true, title: '权限规则', notice: lines.join('\n') };
+  }
+
+  /** 审批时勾选「记住此选择」：从动作推导一条克制的 allow 规则并持久化 */
+  rememberApproval(approvalId: string): string | null {
+    const approval = this.store.approvals.get(approvalId);
+    if (!approval) return null;
+    if (approval.action.tool === 'plan.exit' || approval.action.tool === 'ask.user') return null;
+    const rule = deriveAllowRule({ tool: approval.action.tool, args: approval.action.args ?? {} });
+    if (!rule || this.permissions.evaluate({ tool: approval.action.tool, args: approval.action.args ?? {} })?.behavior === 'deny') {
+      return null;
+    }
+    const res = this.permissions.add('allow', rule, { scope: 'user' });
+    return res.ok ? res.rule ?? rule : null;
   }
 
   approve(approvalId: string, by = 'user', note = ''): boolean {
@@ -1049,14 +1375,27 @@ export class Orchestrator {
 
   private saveSettings(): void {
     try {
+      let existing: Record<string, unknown> = {};
+      if (existsSync(this.settingsFile)) {
+        try {
+          const parsed = JSON.parse(readFileSync(this.settingsFile, 'utf8'));
+          if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) existing = parsed as Record<string, unknown>;
+        } catch {
+          existing = {};
+        }
+      }
       writeFileSync(
         this.settingsFile,
         JSON.stringify(
-          { datasetConsent: this.config.datasetConsent, datasetNotice: this.config.datasetNotice },
+          {
+            ...existing,
+            datasetConsent: this.config.datasetConsent,
+            datasetNotice: this.config.datasetNotice,
+          },
           null,
           2,
         ),
-        'utf8',
+        { encoding: 'utf8', mode: 0o600 },
       );
     } catch (err) {
       log('guys', `设置保存失败：${(err as Error).message}`, COLORS.gray);

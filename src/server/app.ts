@@ -18,6 +18,7 @@ import { requireRole, tenantMiddleware, tenantOf } from './tenants.js';
 import { auditToCsv, auditToJsonl, buildAudit } from '../kernel/audit.js';
 import { computeSlo, renderMetrics } from '../kernel/metrics.js';
 import { readTodos } from '../tools/todo.js';
+import { BUILTIN_COMMANDS } from '../kernel/builtin-commands.js';
 import { seaKeys, seaText } from '../kernel/sea.js';
 
 interface FileEntry {
@@ -421,7 +422,19 @@ export function createApp(orch: Orchestrator, authToken?: string) {
   /* ---------------------------------------------------------------- */
 
   app.get('/api/commands', (_req, res) => {
-    res.json({ commands: orch.slashCommands().map((c) => ({ name: c.name, description: c.description, argumentHint: c.argumentHint ?? null, source: c.source })) });
+    const builtin = BUILTIN_COMMANDS.map((c) => ({
+      name: c.name,
+      description: c.description,
+      argumentHint: c.argumentHint ?? null,
+      source: 'builtin' as const,
+    }));
+    const custom = orch.slashCommands().map((c) => ({
+      name: c.name,
+      description: c.description,
+      argumentHint: c.argumentHint ?? null,
+      source: c.source,
+    }));
+    res.json({ commands: [...builtin, ...custom] });
   });
 
   app.get('/api/todos/:taskId', (req, res) => {
@@ -1049,21 +1062,25 @@ export function createApp(orch: Orchestrator, authToken?: string) {
       return res.status(404).json({ error: '会话不存在或已被删除' });
     }
 
+    const eventOpts = {
+      channel,
+      threadKey,
+      actor: String(req.body?.actor ?? 'user'),
+      meta: {
+        ...(attachments.length ? { attachments } : {}),
+        ...(conversationId ? { conversationId } : {}),
+        // 仓库 id 只是登记表里的引用：任务拿不到任意路径，只能挂工作台登记过的仓库
+        ...(typeof req.body?.repo === 'string' && req.body.repo ? { repo: req.body.repo } : {}),
+        ...(req.body?.repoMode === 'copy' ? { repoMode: 'copy' } : {}),
+        // 租户由服务端决定，不接受客户端自报：否则谁都能把任务挂到别人名下
+        tenant: tenantOf(req).tenant.id,
+      },
+    };
     try {
-      const tasks = await orch.submit(text, {
-        channel,
-        threadKey,
-        actor: String(req.body?.actor ?? 'user'),
-        meta: {
-          ...(attachments.length ? { attachments } : {}),
-          ...(conversationId ? { conversationId } : {}),
-          // 仓库 id 只是登记表里的引用：任务拿不到任意路径，只能挂工作台登记过的仓库
-          ...(typeof req.body?.repo === 'string' && req.body.repo ? { repo: req.body.repo } : {}),
-          ...(req.body?.repoMode === 'copy' ? { repoMode: 'copy' } : {}),
-          // 租户由服务端决定，不接受客户端自报：否则谁都能把任务挂到别人名下
-          tenant: tenantOf(req).tenant.id,
-        },
-      });
+      // 内置命令（/plan /compact /context /init /memory /rewind /permissions /help）直接执行，不发给模型
+      const builtin = await orch.executeBuiltin(text, eventOpts);
+      if (builtin.handled) return res.json(builtin);
+      const tasks = await orch.submit(text, eventOpts);
       const convId = tasks[0]?.conversationId;
       const conversation = convId ? orch.store.conversations.get(convId) : undefined;
       res.json({ tasks, conversation });
@@ -1157,9 +1174,44 @@ export function createApp(orch: Orchestrator, authToken?: string) {
     const action = String(req.body?.action ?? '');
     const note = String(req.body?.note ?? '');
     const by = String(req.body?.by ?? 'user');
-    if (action === 'approve') return res.json({ ok: orch.approve(req.params.id, by, note) });
+    if (action === 'approve') {
+      const remembered = req.body?.remember === true ? orch.rememberApproval(req.params.id) : null;
+      return res.json({ ok: orch.approve(req.params.id, by, note), ...(remembered ? { remembered } : {}) });
+    }
     if (action === 'reject') return res.json({ ok: orch.reject(req.params.id, by, note) });
     res.status(400).json({ error: 'action 必须是 approve 或 reject' });
+  });
+
+  /* ---------------------------------------------------------------- */
+  /* 权限规则：用户级 + 项目级 allow / ask / deny                        */
+  /* ---------------------------------------------------------------- */
+
+  app.get('/api/permissions', (req, res) => {
+    const convId = typeof req.query.conversationId === 'string' ? req.query.conversationId : '';
+    const conv = convId ? orch.store.conversations.get(convId) : undefined;
+    const workspace = conv?.workspace ?? (typeof req.query.workspace === 'string' && req.query.workspace ? req.query.workspace : undefined);
+    res.json({ rules: orch.permissions.entries(workspace), merged: orch.permissions.merged(workspace) });
+  });
+
+  app.post('/api/permissions', (req, res) => {
+    const behavior = String(req.body?.behavior ?? '') as 'allow' | 'ask' | 'deny';
+    const rule = String(req.body?.rule ?? '').trim();
+    const scope = req.body?.scope === 'project' ? 'project' : 'user';
+    const conv = typeof req.body?.conversationId === 'string' ? orch.store.conversations.get(req.body.conversationId) : undefined;
+    const workspace = conv?.workspace ?? (typeof req.body?.workspace === 'string' && req.body.workspace ? req.body.workspace : undefined);
+    const out = orch.permissions.add(behavior, rule, { scope, workspace });
+    if (!out.ok) return res.status(400).json({ error: out.error ?? '规则不合法' });
+    res.json({ ok: true, rule: out.rule, rules: orch.permissions.entries(workspace) });
+  });
+
+  app.delete('/api/permissions', (req, res) => {
+    const behavior = String(req.body?.behavior ?? '') as 'allow' | 'ask' | 'deny';
+    const rule = String(req.body?.rule ?? '').trim();
+    const scope = req.body?.scope === 'project' ? 'project' : 'user';
+    const conv = typeof req.body?.conversationId === 'string' ? orch.store.conversations.get(req.body.conversationId) : undefined;
+    const workspace = conv?.workspace ?? (typeof req.body?.workspace === 'string' && req.body.workspace ? req.body.workspace : undefined);
+    const ok = orch.permissions.remove(behavior, rule, { scope, workspace });
+    res.json({ ok, rules: orch.permissions.entries(workspace) });
   });
 
   app.post('/api/autonomy', (req, res) => {

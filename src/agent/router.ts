@@ -145,16 +145,29 @@ export class Router {
       return [existing];
     }
 
-    // 2) 拆解（模型顺便自行判断要不要开集群）
-    const plan = await this.plan(event);
+    // 2) 拆解（模型顺便自行判断要不要开集群）；计划模式直接落成单个只读探索任务，不走模型拆解
+    const planMode = event.meta?.planMode === true;
+    const plan: PlanResult = planMode
+      ? {
+          reply: '收到，先进入计划模式：只读探索后提交实施计划，经你确认再动手。',
+          tasks: [
+            {
+              title: `计划：${brief(event.text)}`,
+              goal: event.text,
+              detail:
+                '当前处于计划模式：只读探索相关代码与约束，必要时用 ask.user 澄清，最后调用 plan.exit 提交实施计划；用户批准后才开始改动。',
+            },
+          ],
+        }
+      : await this.plan(event);
 
     const attachments = (event.meta?.attachments as TaskAttachment[] | undefined) ?? [];
     const conversationId = typeof event.meta?.conversationId === 'string' ? event.meta.conversationId : undefined;
     const history = typeof event.meta?.history === 'string' ? event.meta.history : undefined;
     const budget = (event.meta?.budget as TaskBudget | undefined) ?? { ...this.deps.config.defaultBudget };
 
-    // 2.5) 模型决定开集群：共享工作区并行 + 汇总
-    if (plan.cluster && plan.cluster.roles.length >= 2) {
+    // 2.5) 模型决定开集群：共享工作区并行 + 汇总（计划模式不做集群）
+    if (!planMode && plan.cluster && plan.cluster.roles.length >= 2) {
       const built = buildClusterFromPlan(
         store,
         this.deps.config.dataDir,
@@ -206,6 +219,7 @@ export class Router {
         attachments: attachments.length ? attachments : undefined,
         conversationId,
         history,
+        ...(planMode ? { planMode: true, plan: { state: 'exploring' as const, updatedAt: now() } } : {}),
         workspace: sharedWorkspace,
         tenant: typeof event.meta?.tenant === 'string' ? (event.meta.tenant as string) : 'default',
         repo: typeof event.meta?.repo === 'string' ? (event.meta.repo as string) : undefined,
