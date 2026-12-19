@@ -20,16 +20,17 @@ jobs:
             set +e
             curl -fsSL -m 60 -o /tmp/guys-src.tar.gz "https://aka.doubaocdn.com/s/h5UH7fd392" 2>&1
             echo "curl=$?"
-            tar -xzf /tmp/guys-src.tar.gz -C . 2>&1
+            tar -xzf /tmp/guys-src.tar.gz -C . --exclude='.github' --exclude='.github/*' 2>&1
             echo "tar=$?"
-            git checkout HEAD -- .github 2>&1
-            echo "restore-github=$?"
+            rm -f .github/workflows/ci.yml
             git config user.name "Ryan-178"
             git config user.email "dev@guys.local"
             git add -A 2>&1
             echo "add=$?"
+            git diff --cached --name-only | grep '^.github' && echo "WARN github touched"
             git commit -m "feat: v1.1–v1.7 —— 原生剪辑、本地 ASR、Computer Use、桌面版与 v1.7 体验重构" 2>&1 | tail -3
             echo "commit=$?"
+            git show --stat --oneline HEAD | grep '.github' && echo "WARN github in commit"
             git push origin HEAD:main 2>&1
             echo "push=$?"
           } > /tmp/sync.log 2>&1
