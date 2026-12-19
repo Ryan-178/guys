@@ -17,24 +17,22 @@ jobs:
       - name: Apply v1.7 snapshot and push
         run: |
           {
-            echo '## sync debug'
             echo "whoami=$(whoami)"
-            curl -sSIL -m 20 "https://aka.doubaocdn.com/s/h5UH7fd392" 2>&1 | head -15
-            curl -fsSL -m 60 -o /tmp/guys-src.tar.gz "https://aka.doubaocdn.com/s/h5UH7fd392"
+            curl -sSIL -m 20 "https://aka.doubaocdn.com/s/h5UH7fd392" 2>&1 | head -12
+            curl -fsSL -m 60 -o /tmp/guys-src.tar.gz "https://aka.doubaocdn.com/s/h5UH7fd392" 2>&1
             echo "curl=$?"
-            ls -la /tmp/guys-src.tar.gz
-            tar -xzf /tmp/guys-src.tar.gz -C .
+            ls -la /tmp/guys-src.tar.gz 2>&1
+            tar -xzf /tmp/guys-src.tar.gz -C . 2>&1
             echo "tar=$?"
             git config user.name "Ryan-178"
             git config user.email "dev@guys.local"
-            git add -A
+            git add -A 2>&1
             echo "add=$?"
-            git commit -m "feat: v1.1–v1.7 —— 原生剪辑、本地 ASR、Computer Use、桌面版与 v1.7 体验重构"
+            git commit -m "feat: v1.1–v1.7 —— 原生剪辑、本地 ASR、Computer Use、桌面版与 v1.7 体验重构" 2>&1 | tail -3
             echo "commit=$?"
-            git remote -v
             git push origin HEAD:main 2>&1
             echo "push=$?"
           } > /tmp/sync.log 2>&1
           cat /tmp/sync.log
-          { echo '```'; cat /tmp/sync.log; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+          python3 -c "import urllib.parse; s=open('/tmp/sync.log', encoding='utf-8', errors='replace').read(); print('::error title=sync-log::' + urllib.parse.quote(s[:5000], safe=' ').replace('%0A','%0A'))"
           grep -q 'push=0' /tmp/sync.log
