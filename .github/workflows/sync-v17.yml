@@ -1,0 +1,26 @@
+name: Sync v1.7 snapshot
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/sync-v17.yml
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Apply v1.7 snapshot and push
+        run: |
+          curl -fsSL -o /tmp/guys-src.tar.gz "https://aka.doubaocdn.com/s/h5UH7fd392"
+          tar -xzf /tmp/guys-src.tar.gz -C .
+          rm -f .github/workflows/sync-v17.yml
+          git config user.name "Ryan-178"
+          git config user.email "dev@guys.local"
+          git add -A
+          git commit -m "feat: v1.1–v1.7 —— 原生剪辑、本地 ASR、Computer Use、桌面版与 v1.7 体验重构"
+          git push origin HEAD:main
