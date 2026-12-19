@@ -1,3 +1,4 @@
+import type { ExecPolicyStore } from '../kernel/execpolicy.js';
 import type { ActionDescriptor, AutonomyMode, PolicyDecision, RiskLevel } from '../types.js';
 
 const RISK_ORDER: Record<RiskLevel, number> = { low: 0, medium: 1, high: 2, critical: 3 };
@@ -77,10 +78,22 @@ const BASE_RISK: Record<string, RiskLevel> = {
   'git.diff': 'low',
   'git.log': 'low',
   'web.fetch': 'low',
+  'web.search': 'low',
+  'computer.screen': 'low',
+  'computer.act': 'medium',
+  'desktop.act': 'medium',
+  'edit.open': 'low',
+  'edit.inspect': 'low',
+  'edit.apply': 'medium',
+  'edit.render': 'high',
+  'edit.caption': 'medium',
+  'asr.status': 'low',
+  'asr.transcribe': 'medium',
   'task.note': 'low',
   'fs.write': 'medium',
   'fs.patch': 'medium',
   'shell.run': 'medium',
+  'agent.delegate': 'medium',
   'git.commit': 'medium',
   'git.branch': 'medium',
   'github.issue': 'medium',
@@ -122,6 +135,15 @@ function escalate(action: ActionDescriptor): RiskLevel {
     }
   }
 
+  if (action.tool === 'fs.patch') {
+    // 补丁文本里提到的路径（含 Move to 目标）命中敏感文件 → 升到 critical
+    const patch = str(action, 'patch');
+    const paths = [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/gm)].map((m) => m[1]!.trim());
+    if (paths.some((p) => /\.(env|pem|key|p12)$/.test(p) || /secret|credential|id_rsa/i.test(p))) {
+      risk = max(risk, 'critical');
+    }
+  }
+
   if (action.tool === 'git.push') {
     const branch = str(action, 'branch');
     if (branch === 'main' || branch === 'master') risk = max(risk, 'critical');
@@ -141,8 +163,14 @@ export function summarizeAction(action: ActionDescriptor): string {
       return `执行命令：${str(action, 'command')}`;
     case 'fs.write':
       return `写入文件：${str(action, 'path')}`;
-    case 'fs.patch':
-      return `修改文件：${str(action, 'path')}`;
+    case 'fs.patch': {
+      const patch = str(action, 'patch');
+      const n = [...patch.matchAll(/^\*\*\* (?:Add File|Update File|Delete File): /gm)].length;
+      const first = patch.match(/^\*\*\* (?:Add File|Update File|Delete File): (.+)$/m)?.[1]?.trim();
+      return `应用补丁：${n} 个文件${first ? `（${first}${n > 1 ? ' 等' : ''}）` : ''}`;
+    }
+    case 'agent.delegate':
+      return `派子 Agent（${str(action, 'model') || '默认模型'}）：${str(action, 'prompt').slice(0, 80)}`;
     case 'git.push':
       return `推送分支：${str(action, 'branch') || '当前分支'}`;
     case 'git.commit':
@@ -151,6 +179,29 @@ export function summarizeAction(action: ActionDescriptor): string {
       return `创建 PR：${str(action, 'title')}`;
     case 'github.merge':
       return `合并 PR：#${str(action, 'number')}`;
+    case 'computer.screen':
+      return '截取当前屏幕';
+    case 'computer.act': {
+      const raw = action.args?.actions;
+      const list = Array.isArray(raw) ? raw.map(String) : typeof raw === 'string' ? raw.split(/\r?\n/).filter(Boolean) : [];
+      const head = list.slice(0, 3).join('；');
+      return `操作桌面（${list.length} 步）：${head}${list.length > 3 ? ' …' : ''}`;
+    }
+    case 'desktop.act': {
+      const raw = action.args?.steps;
+      const steps = Array.isArray(raw) ? raw : [];
+      const head = steps
+        .slice(0, 4)
+        .map((st) => {
+          const row = st && typeof st === 'object' ? (st as Record<string, unknown>) : {};
+          const action = typeof row.action === 'string' ? row.action : '';
+          const text = row.text != null ? ` "${String(row.text).slice(0, 30)}"` : '';
+          const pos = row.x != null && row.y != null ? ` (${row.x},${row.y})` : '';
+          return `${action}${pos}${text}`;
+        })
+        .join('；');
+      return `桌面动作（${steps.length} 步）：${head}${steps.length > 4 ? ' …' : ''}`;
+    }
     default: {
       const keys = Object.keys(a).slice(0, 3);
       return `${action.tool}(${keys.map((k) => `${k}=${str(action, k).slice(0, 40)}`).join(', ')})`;
@@ -170,7 +221,13 @@ export function summarizeAction(action: ActionDescriptor): string {
 export class Policy {
   private readonly modeOrder: AutonomyMode[] = ['observe', 'supervised', 'autonomous', 'yolo'];
 
-  constructor(public mode: AutonomyMode) {}
+  /** execPolicy 可选：传了就把命令前缀规则（allow/forbid）接进决策 */
+  constructor(public mode: AutonomyMode, private readonly execPolicy?: ExecPolicyStore) {}
+
+  /** 兼容旧调用：风险分已取消（连续写操作不再升级审批） */
+  clearSession(_session: string): void {
+    /* 无需清理 */
+  }
 
   decide(action: ActionDescriptor): PolicyDecision {
     const risk = escalate(action);
@@ -179,6 +236,25 @@ export class Policy {
     for (const rule of ABSOLUTE_DENY) {
       if (rule.test(descriptor)) {
         return { verdict: 'deny', risk: 'critical', reason: `拒绝：${rule.reason}` };
+      }
+    }
+
+    // 命令前缀规则（execpolicy）：在绝对拒绝之后、模式判定之前生效
+    if (descriptor.tool === 'shell.run' && this.execPolicy) {
+      const command = str(descriptor, 'command');
+      const verdict = command ? this.execPolicy.evaluate(command) : { decision: 'none' as const };
+      if (verdict.decision === 'forbid') {
+        return {
+          verdict: 'deny',
+          risk: 'high',
+          reason: `命令策略禁止：${verdict.justification ?? verdict.matched?.join(' ') ?? command}`,
+        };
+      }
+      if (verdict.decision === 'allow') {
+        // allow 规则只免去审批/风险升级，不能突破 observe 的只读边界
+        if (this.mode !== 'observe' || risk === 'low') {
+          return { verdict: 'allow', risk, reason: `命令策略放行：${verdict.matched?.join(' ') ?? command}` };
+        }
       }
     }
 
@@ -196,7 +272,9 @@ export class Policy {
       return { verdict: 'allow', risk, reason: 'yolo 模式：除绝对拒绝清单外全部放行' };
     }
 
-    // autonomous
+    // autonomous：工作区内的普通读写（low/medium）直接放行。
+    // 不再因为「连续写了几次」就升级审批 —— 那会打断正常的连续编辑；
+    // 只有真正高危（碰系统/敏感路径、危险命令等）才问人。
     if (risk === 'critical') return { verdict: 'ask', risk, reason: 'autonomous 模式：critical 风险需人工确认' };
     if (risk === 'high') return { verdict: 'ask', risk, reason: 'autonomous 模式：high 风险需人工确认' };
     return { verdict: 'allow', risk, reason: `autonomous 模式：${risk} 风险自动放行` };

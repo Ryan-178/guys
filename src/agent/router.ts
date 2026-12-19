@@ -3,12 +3,15 @@ import type {
   InboundEvent,
   Task,
   TaskAttachment,
+  TaskBudget,
   ToolSchema,
 } from '../types.js';
+import { buildClusterFromPlan } from './cluster-build.js';
+import type { ClusterRole } from './cluster.js';
 import type { Store } from '../kernel/store.js';
 import type { ModelProvider } from '../types.js';
 import type { GuysConfig } from '../types.js';
-import type { Worker } from './worker.js';
+import type { Executor } from '../runtime/nodes.js';
 import { id, log, now, safeJson, COLORS } from '../kernel/util.js';
 
 export interface ChannelSink {
@@ -25,15 +28,24 @@ interface PlannedTask {
   deps?: number[];
 }
 
+interface PlanResult {
+  reply: string;
+  tasks: PlannedTask[];
+  /** 模型自己判断这次值得开集群：给出分工，直接落成共享工作区的并行任务 + 汇总者 */
+  cluster?: { title?: string; roles: ClusterRole[] };
+}
+
 export interface RouterDeps {
   store: Store;
   provider: ModelProvider;
   config: GuysConfig;
   sinks: Map<ChannelKind, ChannelSink>;
-  /** 从池子里借一个空闲 worker；没有就返回 null，任务继续排队 */
-  acquireWorker: () => Worker | null;
-  /** 长期记忆，注入规划上下文 */
-  memory?: () => string[];
+  /** 借一个还有空槽的执行体（本地 Worker 或远端节点）；没有就返回 null，任务继续排队 */
+  acquireExecutor: () => Executor | null;
+  /** 当前总并发槽位：本地 worker 数 + 在线节点容量 */
+  capacity?: () => number;
+  /** 按 query 检索长期记忆，返回事实文本；配了 embedding 时是异步的 */
+  memory?: (query: string) => string[] | Promise<string[]>;
 }
 
 const EMIT_PLAN: ToolSchema = {
@@ -43,9 +55,29 @@ const EMIT_PLAN: ToolSchema = {
     type: 'object',
     properties: {
       reply: { type: 'string', description: '先对用户说的一句话，口语化，不超过 40 字' },
+      cluster: {
+        type: 'object',
+        description:
+          '只有当你判断这个目标明显适合多执行体并行（2~4 个互不重叠的角色，共享工作区，最后汇总）时才填；普通任务、单文件改动、问答都不要填。开不开集群由你判断，用户不会手动开关。',
+        properties: {
+          title: { type: 'string', description: '集群的一句话标题，不超过 20 字' },
+          roles: {
+            type: 'array',
+            items: {
+              type: 'object',
+              properties: {
+                role: { type: 'string', description: '角色名，2~6 字' },
+                goal: { type: 'string', description: '该角色可独立执行的一句话目标，写清产出文件' },
+              },
+              required: ['role', 'goal'],
+            },
+          },
+        },
+        required: ['roles'],
+      },
       tasks: {
         type: 'array',
-        description: '拆出来的任务，1~6 个。能一个做完就别拆。',
+        description: '拆出来的任务，1~6 个。能一个做完就别拆。用了 cluster 时这一项可以留空。',
         items: {
           type: 'object',
           properties: {
@@ -61,6 +93,14 @@ const EMIT_PLAN: ToolSchema = {
     },
     required: ['reply', 'tasks'],
   },
+};
+
+/** 渠道名对用户没意义（http / cli / feishu），落到界面上要能看懂 */
+const CHANNEL_LABEL: Record<string, string> = {
+  http: '工作台界面',
+  cli: '终端',
+  feishu: '飞书',
+  github: 'GitHub',
 };
 
 /**
@@ -105,11 +145,44 @@ export class Router {
       return [existing];
     }
 
-    // 2) 拆解
+    // 2) 拆解（模型顺便自行判断要不要开集群）
     const plan = await this.plan(event);
 
-    // 3) 落库
     const attachments = (event.meta?.attachments as TaskAttachment[] | undefined) ?? [];
+    const conversationId = typeof event.meta?.conversationId === 'string' ? event.meta.conversationId : undefined;
+    const history = typeof event.meta?.history === 'string' ? event.meta.history : undefined;
+    const budget = (event.meta?.budget as TaskBudget | undefined) ?? { ...this.deps.config.defaultBudget };
+
+    // 2.5) 模型决定开集群：共享工作区并行 + 汇总
+    if (plan.cluster && plan.cluster.roles.length >= 2) {
+      const built = buildClusterFromPlan(
+        store,
+        this.deps.config.dataDir,
+        { title: plan.cluster.title?.trim() || brief(event.text), roles: plan.cluster.roles },
+        event.text,
+        {
+          channel: event.channel,
+          threadKey: event.threadKey,
+          actor: event.actor,
+          attachments,
+          conversationId,
+          history,
+          budget,
+        },
+      );
+      const sink = this.deps.sinks.get(event.channel);
+      const reply = plan.reply || `收到，这个目标适合并行：开了 ${built.cluster.members.length} 个执行体 + 1 个汇总。`;
+      if (sink) void sink.send(event.threadKey, reply).catch(() => undefined);
+      else log('router', `→ ${reply}`, COLORS.gray);
+      log('router', `集群「${built.cluster.title}」：${built.cluster.members.length} 个执行体 + 1 个汇总`, COLORS.magenta);
+      this.dispatch();
+      return built.tasks;
+    }
+
+    // 3) 落库
+    // 告警类入口可以指定优先级：监控告警不该排在一次普通整理后面
+    const forcedPriority = Number(event.meta?.priority);
+    const sharedWorkspace = typeof event.meta?.workspace === 'string' ? event.meta.workspace : undefined;
     const created: Task[] = [];
     plan.tasks.forEach((p, index) => {
       const task: Task = {
@@ -123,14 +196,20 @@ export class Router {
           eventId: event.id,
           actor: event.actor,
         },
-        priority: clampPriority(p.priority ?? 1),
+        priority: Number.isFinite(forcedPriority) && forcedPriority >= 0 ? clampPriority(forcedPriority) : clampPriority(p.priority ?? 1),
         state: 'queued',
         deps: (p.deps ?? []).map((i) => created[i]?.id ?? '').filter(Boolean),
         attempts: 0,
-        budget: { ...this.deps.config.defaultBudget },
-        usage: { steps: 0, tokens: 0 },
+        budget: { ...budget },
+        usage: { steps: 0, tokens: 0, contextWindow: budget.maxTokens },
         tags: [],
         attachments: attachments.length ? attachments : undefined,
+        conversationId,
+        history,
+        workspace: sharedWorkspace,
+        tenant: typeof event.meta?.tenant === 'string' ? (event.meta.tenant as string) : 'default',
+        repo: typeof event.meta?.repo === 'string' ? (event.meta.repo as string) : undefined,
+        repoMode: event.meta?.repoMode === 'copy' ? 'copy' : undefined,
         createdAt: now(),
         updatedAt: now(),
       };
@@ -158,10 +237,10 @@ export class Router {
   /* 规划                                                          */
   /* ------------------------------------------------------------ */
 
-  private async plan(event: InboundEvent): Promise<{ reply: string; tasks: PlannedTask[] }> {
+  private async plan(event: InboundEvent): Promise<PlanResult> {
     const { store, config } = this.deps;
     const active = store.activeTasks();
-    const facts = this.deps.memory?.() ?? [];
+    const facts = (await this.deps.memory?.(event.text)) ?? [];
 
     const system = [
       '你是 Guys 的全局协调器（Router）。你的职责是把用户的一句话，拆成可以被独立执行的任务。',
@@ -171,7 +250,15 @@ export class Router {
       '- 每个 goal 必须是自洽的：执行体看不到这次对话的上下文，goal 本身就要能看懂。',
       '- 依赖用 deps 表达（指向同一批任务的下标），不要用文字描述先后。',
       '- 用户只是闲聊、问一句、要个解释的：拆成一个任务，detail 写「直接回答，不需要改文件」。',
+      '- 是否使用集群（cluster 字段）完全由你判断：目标明显能拆成 2~4 个互不重叠、可并行的方向（例如同时调研多个方案、同时改多个独立模块并验证）时才填 cluster；普通改动、问答、单线程步骤不要用。',
       '',
+      ...(typeof event.meta?.history === 'string' && event.meta.history.trim()
+        ? [
+            '## 本会话上文（用户可能在继续追问，结合上文理解「它/这个/继续」指什么；沿用已确定的结论，不要重做）',
+            event.meta.history.trim(),
+            '',
+          ]
+        : []),
       `## 当前状态`,
       `- 自主性档位：${config.autonomy}`,
       `- 正在跑的任务：${active.length} 个`,
@@ -198,8 +285,20 @@ export class Router {
         return { reply: res.message.content.slice(0, 80), tasks: [{ title: brief(event.text), goal: event.text }] };
       }
 
-      const parsed = safeJson<{ reply?: string; tasks?: PlannedTask[] }>(call.arguments, {});
+      const parsed = safeJson<{ reply?: string; tasks?: PlannedTask[]; cluster?: { title?: string; roles?: ClusterRole[] } }>(
+        call.arguments,
+        {},
+      );
+      const roles = (parsed.cluster?.roles ?? [])
+        .filter((r) => r && typeof r.role === 'string' && typeof r.goal === 'string')
+        .map((r) => ({ role: r.role.trim().slice(0, 8), goal: r.goal.trim().slice(0, 600) }))
+        .filter((r) => r.role && r.goal)
+        .slice(0, 4);
+      const cluster = roles.length >= 2 && roles.length === new Set(roles.map((r) => r.role.toLowerCase())).size
+        ? { title: typeof parsed.cluster?.title === 'string' ? parsed.cluster.title.trim().slice(0, 30) : undefined, roles }
+        : undefined;
       const tasks = (parsed.tasks ?? []).filter((t) => t && t.goal).slice(0, 6);
+      if (cluster && tasks.length === 0) return { reply: parsed.reply ?? '', tasks: [], cluster };
       if (tasks.length === 0) return { reply: parsed.reply ?? '', tasks: [{ title: brief(event.text), goal: event.text }] };
       return { reply: parsed.reply ?? '', tasks };
     } catch (err) {
@@ -218,16 +317,17 @@ export class Router {
     try {
       const dispatched = new Set<string>();
       for (;;) {
-        if (this.deps.store.activeTasks().filter((t) => t.state === 'running').length >= this.deps.config.concurrency) break;
+        const capacity = this.deps.capacity?.() ?? this.deps.config.concurrency;
+        if (this.deps.store.activeTasks().filter((t) => t.state === 'running').length >= capacity) break;
 
         const task = this.nextRunnable(dispatched);
         if (!task) break;
 
-        const worker = this.deps.acquireWorker();
-        if (!worker) break;
+        const executor = this.deps.acquireExecutor();
+        if (!executor) break;
 
         dispatched.add(task.id);
-        void worker.run(task).catch((err) => {
+        void executor.run(task).catch((err) => {
           this.deps.store.write('task.updated', {
             id: task.id,
             state: 'failed',
@@ -291,7 +391,7 @@ export class Router {
       taskId: task.id,
       kind: 'system',
       title: '已归档',
-      body: `结论已回写到 ${task.origin.channel}`,
+      body: `结论已回写到${CHANNEL_LABEL[task.origin.channel] ?? task.origin.channel}`,
       at: now(),
     });
   }
@@ -300,9 +400,22 @@ export class Router {
   /* 人机接口                                                      */
   /* ------------------------------------------------------------ */
 
-  resolveApproval(approvalId: string, approved: boolean, by: string, note: string, workers: Worker[]): boolean {
+  resolveApproval(approvalId: string, approved: boolean, by: string, note: string, workers: Executor[]): boolean {
+    const approval = this.deps.store.approvals.get(approvalId);
     for (const w of workers) {
       if (w.resolveApproval(approvalId, approved, by, note)) {
+        // 审批等待要从最大执行时间里扣掉，否则人离开半小时回来，任务会被看门狗立刻判超时
+        if (approval) {
+          const task = this.deps.store.tasks.get(approval.taskId);
+          if (task) {
+            const waited = Math.max(0, now() - approval.requestedAt);
+            this.deps.store.write('task.updated', {
+              id: task.id,
+              usage: { ...task.usage, approvalMs: (task.usage.approvalMs ?? 0) + waited },
+              updatedAt: now(),
+            });
+          }
+        }
         this.dispatch();
         return true;
       }
@@ -310,12 +423,12 @@ export class Router {
     return false;
   }
 
-  cancel(taskId: string, workers: Worker[]): boolean {
+  cancel(taskId: string, workers: Executor[]): boolean {
     const task = this.deps.store.tasks.get(taskId);
     if (!task) return false;
     if (task.state === 'done' || task.state === 'failed' || task.state === 'cancelled') return false;
 
-    const worker = workers.find((w) => w.info.taskId === taskId);
+    const worker = workers.find((w) => w.info.taskId === taskId && w.info.state === 'busy');
     if (worker) {
       worker.cancel('用户取消');
     } else {

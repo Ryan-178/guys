@@ -208,7 +208,7 @@ test('反馈与开关：写进日志，运行期可热切换', async () => {
   assert.equal(orch.feedback('task_not_exist', 'up'), false, '不存在的任务不能写反馈');
 
   const flags = orch.setFlags({ thinking: true, research: true });
-  assert.deepEqual(flags, { thinking: true, research: true });
+  assert.deepEqual(flags, { thinking: true, research: true, selfCheck: false });
   assert.equal(orch.flags().thinking, true);
   assert.equal(orch.status().thinking, true);
 

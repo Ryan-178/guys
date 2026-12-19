@@ -1,0 +1,122 @@
+{
+  "name": "guys-desktop",
+  "productName": "Guys",
+  "version": "1.7.0",
+  "description": "Guys — 桌面版（原生窗口，不再是浏览器标签页）",
+  "main": "dist/main.cjs",
+  "private": true,
+  "license": "MIT",
+  "author": "Guys",
+  "scripts": {
+    "build": "node scripts/build.mjs",
+    "start": "node scripts/build.mjs && electron .",
+    "dist:win": "node scripts/make-installer.mjs",
+    "dist:linux": "node scripts/build.mjs && electron-builder --linux AppImage tar.gz --x64",
+    "dist:mac": "node scripts/build.mjs && electron-builder --mac zip --x64 --arm64"
+  },
+  "devDependencies": {
+    "@electron/asar": "^4.3.4",
+    "electron": "^45.8.2",
+    "electron-builder": "^26.18.0",
+    "esbuild": "^0.28.2"
+  },
+  "build": {
+    "appId": "com.guys.desktop",
+    "productName": "Guys",
+    "executableName": "Guys",
+    "copyright": "Guys · MIT License",
+    "directories": {
+      "output": "out",
+      "buildResources": "build"
+    },
+    "files": [
+      "dist/**/*",
+      "package.json"
+    ],
+    "extraResources": [
+      {
+        "from": "../web",
+        "to": "web"
+      },
+      {
+        "from": "../assets/models.catalog.enc",
+        "to": "assets/models.catalog.enc"
+      },
+      {
+        "from": "../assets/models.catalog.enc.b64",
+        "to": "assets/models.catalog.enc.b64"
+      },
+      {
+        "from": "build/icon.png",
+        "to": "icon.png"
+      }
+    ],
+    "asar": true,
+    "artifactName": "Guys-${version}-${os}-${arch}.${ext}",
+    "win": {
+      "icon": "build/icon.ico",
+      "target": [
+        {
+          "target": "nsis",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "zip",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "nsis": {
+      "oneClick": true,
+      "perMachine": false,
+      "createDesktopShortcut": true,
+      "createStartMenuShortcut": true,
+      "shortcutName": "Guys",
+      "uninstallDisplayName": "Guys",
+      "runAfterFinish": true,
+      "deleteAppDataOnUninstall": false,
+      "artifactName": "Guys-Setup-${version}-${arch}.${ext}",
+      "language": "2052",
+      "installerLanguages": [
+        "zh_CN"
+      ],
+      "unicode": true
+    },
+    "linux": {
+      "icon": "build/icon.png",
+      "category": "Utility",
+      "synopsis": "Guys Super Agent 工作台",
+      "target": [
+        {
+          "target": "AppImage",
+          "arch": [
+            "x64"
+          ]
+        },
+        {
+          "target": "tar.gz",
+          "arch": [
+            "x64"
+          ]
+        }
+      ]
+    },
+    "mac": {
+      "icon": "build/icon.png",
+      "category": "public.app-category.productivity",
+      "target": [
+        {
+          "target": "zip",
+          "arch": [
+            "x64",
+            "arm64"
+          ]
+        }
+      ]
+    }
+  }
+}

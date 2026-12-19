@@ -27,7 +27,7 @@ export class MockProvider implements ModelProvider {
         reply: '收到，我拆一个任务去做，做完给你结论。',
         tasks: [
           {
-            title: lastUser.slice(0, 24) || '处理请求',
+            title: clip(lastUser, 24) || '处理请求',
             goal: lastUser.slice(0, 400),
             detail: '先了解工作区现状，再产出可交付的结论。',
             priority: 1,
@@ -42,7 +42,7 @@ export class MockProvider implements ModelProvider {
           content: '',
           toolCalls: [{ id: 'mock_plan', name: 'emit_plan', arguments: text }],
         },
-        usage: { promptTokens: estimateTokens(system + lastUser), completionTokens: estimateTokens(text) },
+        usage: mockUsage(estimateTokens(system + lastUser), estimateTokens(text)),
         finishReason: 'tool_calls',
       };
     }
@@ -88,7 +88,7 @@ export class MockProvider implements ModelProvider {
     stream(final);
     return {
       message: { role: 'assistant', content: final },
-      usage: { promptTokens: 120, completionTokens: estimateTokens(final) },
+      usage: mockUsage(120, estimateTokens(final)),
       finishReason: 'stop',
     };
   }
@@ -97,7 +97,33 @@ export class MockProvider implements ModelProvider {
 function reply(content: string, call: { id: string; name: string; arguments: string }): ChatResponse {
   return {
     message: { role: 'assistant', content, toolCalls: [call] },
-    usage: { promptTokens: 80, completionTokens: estimateTokens(content) },
+    usage: mockUsage(80, estimateTokens(content)),
     finishReason: 'tool_calls',
+  };
+}
+
+/** 假模型也要给人看：标题截断时留省略号，别把词从中间劈开 */
+function clip(text: string, max: number): string {
+  const t = text.replace(/\s+/g, ' ').trim();
+  return t.length <= max ? t : `${t.slice(0, max - 1)}…`;
+}
+
+/**
+ * 假模型也要有缓存行为，否则「缓存命中率」这类面板在演示里永远是 0。
+ * 按 55% 命中、5% 写入模拟一个典型的多轮会话。
+ */
+function mockUsage(prompt: number, completion: number): {
+  promptTokens: number;
+  completionTokens: number;
+  cacheReadTokens: number;
+  cacheWriteTokens: number;
+} {
+  const cacheRead = Math.round(prompt * 0.55);
+  const cacheWrite = Math.round(prompt * 0.05);
+  return {
+    promptTokens: Math.max(0, prompt - cacheRead - cacheWrite),
+    completionTokens: completion,
+    cacheReadTokens: cacheRead,
+    cacheWriteTokens: cacheWrite,
   };
 }

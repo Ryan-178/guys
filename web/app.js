@@ -160,6 +160,8 @@ const STATE_LABEL = {
 
 const RISK_LABEL = { low: '低风险', medium: '中风险', high: '高风险', critical: '极高风险' };
 
+const CLUSTER_LABEL = { running: '进行中', done: '已完成', failed: '失败', cancelled: '已取消' };
+
 /* ---------------------------- 状态 ---------------------------- */
 
 const state = {
@@ -169,14 +171,30 @@ const state = {
   models: [],
   tasks: new Map(),
   traces: new Map(),
+  loadedTraces: new Set(),
   approvals: new Map(),
   workers: new Map(),
+  clusters: new Map(),
+  /** 会话：一段可以持续追问的对话（多轮任务共享一个工作区） */
+  conversations: new Map(),
   journal: [],
+  /** 当前选中会话（侧栏高亮） */
+  selectedConvId: null,
+  /** 当前选中的那一轮任务（右栏文件/终端/详情都看它） */
   selectedId: null,
-  project: null,
+  /** 可选仓库列表（来自 /api/repos），选中项决定任务挂在哪个仓库上 */
+  repos: [],
+  repo: '',
+  /** 待办：任务 id -> [{text,status}] */
+  todos: new Map(),
+  /** slash 命令（首次用到时拉一次） */
+  commands: null,
+  /** 工作区版本信息：任务 id -> {mount, snapshots, diff} */
+  workspaceInfo: new Map(),
   filter: 'all',
   view: 'detail',
-  panelOpen: window.innerWidth > 980,
+  // 默认收起：右栏是「用到了才出现」的辅助面，空态时不该先占掉 420px
+  panelOpen: false,
   panelTab: 'preview',
   attachments: [],
   editing: null,
@@ -187,6 +205,9 @@ const state = {
   fileEditing: false,
   theme: localStorage.getItem('guys.theme') || 'auto',
   sending: false,
+  update: null,
+  voice: { available: false, server: false, recording: false, provider: 'none' },
+  optimize: { open: false, mode: 'balanced', loading: false, text: '', result: null },
 };
 
 let liveEl = null;
@@ -195,10 +216,23 @@ let streamRaf = 0;
 
 /* ---------------------------- 接口 ---------------------------- */
 
+/** 非回环访问时 cookie 种不上，就靠链接里的 token：存一次，之后每个请求带上 */
+function bearerToken() {
+  try {
+    const url = new URL(location.href);
+    const fromUrl = url.searchParams.get('token');
+    if (fromUrl) sessionStorage.setItem('guys-token', fromUrl);
+    return sessionStorage.getItem('guys-token') ?? '';
+  } catch {
+    return '';
+  }
+}
+
 async function api(path, opts = {}) {
+  const token = bearerToken();
   const res = await fetch(path, {
     method: opts.method ?? 'GET',
-    headers: { 'content-type': 'application/json' },
+    headers: { 'content-type': 'application/json', ...(token ? { authorization: `Bearer ${token}` } : {}) },
     body: opts.body ? JSON.stringify(opts.body) : undefined,
   });
   const text = await res.text();
@@ -232,22 +266,57 @@ function applyTheme() {
 /* ---------------------------- 数据同步 ---------------------------- */
 
 function applySnapshot(d) {
-  state.status = d.status ?? {};
+  state.status = { ...(d.status ?? {}) };
+  state.status.connectionId = state.status.connection?.id;
   state.flags = d.flags ?? state.flags;
   state.nativeThinking = Boolean(d.status?.nativeThinking);
   state.tasks = new Map((d.tasks ?? []).map((t) => [t.id, t]));
   state.workers = new Map((d.workers ?? []).map((w) => [w.id, w]));
   state.approvals = new Map((d.approvals ?? []).map((a) => [a.id, a]));
+  state.clusters = new Map((d.clusters ?? []).map((c) => [c.id, c]));
+  state.conversations = new Map((d.conversations ?? []).map((c) => [c.id, c]));
+  state.loadedTraces = new Set();
 
-  if (!state.selectedId && state.tasks.size) {
-    const latest = [...state.tasks.values()].sort((a, b) => b.createdAt - a.createdAt)[0];
-    void selectTask(latest.id);
+  if (!state.selectedId) {
+    const latestConv = [...state.conversations.values()]
+      .filter((c) => !c.archived)
+      .sort((a, b) => b.updatedAt - a.updatedAt)[0];
+    const latestTask = latestConv
+      ? convTasks(latestConv.id).slice(-1)[0]
+      : [...state.tasks.values()].sort((a, b) => b.createdAt - a.createdAt)[0];
+    if (latestTask) void selectTask(latestTask.id);
   }
   renderAll();
+  void maybeShowDatasetNotice();
 }
 
 function applyChange(change) {
   if (!change) return;
+  if (change.kind === 'conversation') {
+    const conv = change.conversation;
+    if (change.deleted) {
+      state.conversations.delete(conv.id);
+      const gone = new Set(conv.turns ?? []);
+      for (const [tid, t] of [...state.tasks]) {
+        if (gone.has(tid) || t.conversationId === conv.id) {
+          state.tasks.delete(tid);
+          state.traces.delete(tid);
+          state.stream.delete(tid);
+          state.loadedTraces.delete(tid);
+        }
+      }
+      if (state.selectedConvId === conv.id) {
+        newTask();
+        return;
+      }
+      renderSidebar();
+      return;
+    }
+    state.conversations.set(conv.id, conv);
+    renderSidebar();
+    if (conv.id === state.selectedConvId) renderHead();
+    return;
+  }
   if (change.kind === 'task') {
     const task = change.task;
     state.tasks.set(task.id, task);
@@ -255,7 +324,7 @@ function applyChange(change) {
       state.stream.delete(task.id);
     }
     renderSidebar();
-    if (task.id === state.selectedId) {
+    if (isSelectedTask(task.id) || task.id === state.selectedId) {
       renderHead();
       scheduleStream();
       if (state.panelOpen) renderPanel();
@@ -268,7 +337,7 @@ function applyChange(change) {
     list.push(entry);
     if (list.length > 800) list.splice(0, list.length - 800);
     state.traces.set(entry.taskId, list);
-    if (entry.taskId === state.selectedId) {
+    if (isSelectedTask(entry.taskId)) {
       scheduleStream();
       if (entry.kind === 'tool.result' || entry.kind === 'worker.report') scheduleFiles();
       if (state.panelOpen && (state.panelTab === 'detail' || state.panelTab === 'terminal')) renderPanel();
@@ -277,10 +346,17 @@ function applyChange(change) {
   }
   if (change.kind === 'approval') {
     state.approvals.set(change.approval.id, change.approval);
-    if (change.approval.taskId === state.selectedId) {
+    if (isSelectedTask(change.approval.taskId)) {
       scheduleStream();
       if (state.panelOpen) renderPanel();
     }
+    return;
+  }
+  if (change.kind === 'cluster') {
+    state.clusters.set(change.cluster.id, change.cluster);
+    if (state.panelOpen && state.panelTab === 'cluster') renderPanel();
+    const selected = state.selectedId ? state.tasks.get(state.selectedId) : null;
+    if (selected?.cluster?.id === change.cluster.id) scheduleStream();
     return;
   }
   if (change.kind === 'worker') {
@@ -291,7 +367,7 @@ function applyChange(change) {
 function onToken({ taskId, delta }) {
   const text = (state.stream.get(taskId) ?? '') + delta;
   state.stream.set(taskId, text);
-  if (taskId !== state.selectedId) return;
+  if (!isSelectedTask(taskId)) return;
   if (liveEl && liveTaskId === taskId) {
     liveEl.textContent = text;
     scrollIfNearBottom();
@@ -317,10 +393,77 @@ function connect() {
   };
 }
 
-/* ---------------------------- 任务选择 ---------------------------- */
+/* ---------------------------- 会话与任务选择 ---------------------------- */
+
+const ACTIVE_STATES = new Set(['queued', 'running', 'waiting_approval', 'blocked']);
+const isActiveState = (st) => ACTIVE_STATES.has(st);
+
+/** 一个会话里的所有轮次任务（按时间顺序） */
+function convTasks(convId) {
+  const conv = state.conversations.get(convId);
+  const list = [];
+  const seen = new Set();
+  for (const tid of conv?.turns ?? []) {
+    const t = state.tasks.get(tid);
+    if (t && !seen.has(tid)) {
+      list.push(t);
+      seen.add(tid);
+    }
+  }
+  for (const t of state.tasks.values()) {
+    if (t.conversationId === convId && !seen.has(t.id)) {
+      list.push(t);
+      seen.add(t.id);
+    }
+  }
+  return list.sort((a, b) => (a.createdAt ?? 0) - (b.createdAt ?? 0));
+}
+
+function selectedConversation() {
+  return state.selectedConvId ? state.conversations.get(state.selectedConvId) : null;
+}
+
+function isSelectedTask(taskId) {
+  if (taskId === state.selectedId) return true;
+  const t = state.tasks.get(taskId);
+  return Boolean(t && state.selectedConvId && t.conversationId === state.selectedConvId);
+}
+
+/** 会话状态：有活跃轮次显示活跃状态，否则看最后一轮 */
+function conversationState(tasks) {
+  const active = tasks.find((t) => isActiveState(t.state));
+  if (active) return active.state;
+  return tasks.length ? tasks[tasks.length - 1].state : 'queued';
+}
+
+function conversationActive(convId) {
+  return convTasks(convId).some((t) => isActiveState(t.state));
+}
+
+async function loadTaskDetail(id) {
+  if (state.loadedTraces.has(id)) return;
+  try {
+    const d = await api(`/api/tasks/${id}`);
+    state.tasks.set(d.task.id, d.task);
+    state.traces.set(id, d.trace ?? []);
+    state.loadedTraces.add(id);
+    for (const a of d.approvals ?? []) state.approvals.set(a.id, a);
+    if (isSelectedTask(id)) {
+      renderHead();
+      renderStream('keep');
+      if (state.panelOpen) renderPanel();
+    }
+  } catch (err) {
+    toast(`读取任务失败：${err.message}`);
+  }
+}
 
 async function selectTask(id, { scroll = 'top' } = {}) {
+  const task = state.tasks.get(id);
   state.selectedId = id;
+  if (task?.conversationId && state.conversations.has(task.conversationId)) {
+    state.selectedConvId = task.conversationId;
+  }
   state.currentFile = null;
   state.fileText = null;
   state.fileEditing = false;
@@ -333,24 +476,29 @@ async function selectTask(id, { scroll = 'top' } = {}) {
   renderStream(scroll);
   if (state.panelOpen) renderPanel();
 
-  try {
-    const d = await api(`/api/tasks/${id}`);
-    state.tasks.set(d.task.id, d.task);
-    state.traces.set(id, d.trace ?? []);
-    for (const a of d.approvals ?? []) state.approvals.set(a.id, a);
-    if (state.selectedId === id) {
-      renderHead();
-      renderStream('keep');
-      void loadFiles();
-      if (state.panelOpen) renderPanel();
-    }
-  } catch (err) {
-    toast(`读取任务失败：${err.message}`);
+  // 把同一会话里所有轮次的轨迹都拉下来，才能把多轮对话连起来看
+  const turns = state.selectedConvId ? convTasks(state.selectedConvId) : [task].filter(Boolean);
+  await Promise.all(turns.map((t) => loadTaskDetail(t.id)));
+  if (state.selectedId === id) {
+    renderHead();
+    renderStream('keep');
+    void loadFiles();
+    if (state.panelOpen) renderPanel();
   }
+}
+
+/** 点侧栏里的一段对话：打开它的最新一轮（有正在跑的就看正在跑的） */
+function selectConversation(convId) {
+  const tasks = convTasks(convId);
+  if (!tasks.length) return;
+  const active = tasks.find((t) => isActiveState(t.state));
+  const target = active ?? tasks[tasks.length - 1];
+  void selectTask(target.id, { scroll: 'top' });
 }
 
 function newTask() {
   state.selectedId = null;
+  state.selectedConvId = null;
   state.editing = null;
   state.currentFile = null;
   liveEl = null;
@@ -363,103 +511,168 @@ function newTask() {
 
 /* ---------------------------- 渲染：左栏 ---------------------------- */
 
-function projectOf(task) {
-  const key = task.origin?.threadKey ?? '';
-  if (key.startsWith('gh:')) return key.split(':')[1] || 'GitHub';
-  if (key.startsWith('web:') || key.startsWith('http:')) return '网页';
-  if (key.startsWith('cli:')) return '终端';
-  if (key.startsWith('feishu:')) return '飞书';
-  if (key.startsWith('cron:')) return '定时';
-  return key.split(':')[0] || '其他';
+/** 任务来自哪个入口（给详情/标题用；不再拿它造「Projects」假分组） */
+function sourceLabel(task) {
+  if (!task) return '';
+  if (task.cluster) return `集群 · ${task.cluster.role}`;
+  const ch = task.origin?.channel ?? '';
+  return { http: '工作台', cli: '终端', feishu: '飞书', github: 'GitHub', cron: '定时', system: '系统' }[ch] ?? (ch || '工作台');
 }
 
-function renderSidebar() {
-  const tasks = [...state.tasks.values()].sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
-
-  /* Projects：按任务来源派生，不额外造一套持久化模型 */
-  const counts = new Map();
-  for (const t of tasks) {
-    const p = projectOf(t);
-    counts.set(p, (counts.get(p) ?? 0) + 1);
+async function archiveConversation(convId, archived) {
+  try {
+    const d = await api(`/api/conversations/${encodeURIComponent(convId)}/archive`, {
+      method: 'POST',
+      body: { archived },
+    });
+    if (d.conversation) state.conversations.set(d.conversation.id, d.conversation);
+    renderSidebar();
+    toast(archived ? '已归档：对话保留下来，可在「已归档」里找到' : '已取消归档');
+  } catch (err) {
+    toast(`归档失败：${err.message}`);
   }
-  const projects = $('#projects');
-  projects.replaceChildren(
-    h(
-      'li',
-      null,
-      h(
-        'button',
-        { class: `side-item${state.project === null ? ' is-on' : ''}`, onclick: () => setProject(null) },
-        h('span', { class: 'side-item-text', text: '全部' }),
-        h('span', { class: 'side-item-meta', text: String(tasks.length) }),
-      ),
-    ),
-    ...[...counts.entries()].map(([name, n]) =>
-      h(
-        'li',
-        null,
-        h(
-          'button',
-          { class: `side-item${state.project === name ? ' is-on' : ''}`, onclick: () => setProject(name) },
-          h('span', { class: 'side-item-text', text: name }),
-          h('span', { class: 'side-item-meta', text: String(n) }),
-        ),
-      ),
-    ),
-  );
+}
 
-  const filtered = tasks.filter((t) => {
-    if (state.project && projectOf(t) !== state.project) return false;
-    if (state.filter === 'active') return ['queued', 'running', 'waiting_approval', 'blocked'].includes(t.state);
-    if (state.filter === 'done') return ['done', 'failed', 'cancelled'].includes(t.state);
-    return true;
+async function deleteConversationFlow(conv) {
+  const ok = await confirmDialog({
+    title: '永久删除这个对话？',
+    body: `「${conv.title}」的所有轮次、工具记录和它独占的工作区文件都会被删掉，无法恢复。\n如果只是想收起来，可以选「归档对话」。`,
+    confirmLabel: '永久删除',
+    danger: true,
   });
+  if (!ok) return;
+  try {
+    await api(`/api/conversations/${encodeURIComponent(conv.id)}`, { method: 'DELETE' });
+    toast('对话已永久删除');
+  } catch (err) {
+    toast(`删除失败：${err.message}`);
+  }
+}
 
-  const sessions = $('#sessions');
-  if (!filtered.length) {
-    sessions.replaceChildren(h('li', { class: 'side-empty', text: '还没有任务' }));
-  } else {
-    sessions.replaceChildren(
-      ...filtered.map((t) =>
+function confirmDialog({ title, body, confirmLabel = '确定', danger = false }) {
+  return new Promise((resolve) => {
+    const close = (val) => {
+      veil.remove();
+      resolve(val);
+    };
+    const veil = h(
+      'div',
+      { class: 'dialog-veil', onclick: (e) => e.target === veil && close(false) },
+      h(
+        'div',
+        { class: 'dialog dialog-sm', role: 'dialog', 'aria-modal': 'true' },
+        h('div', { class: 'dialog-head' }, h('h2', { text: title })),
+        h('div', { class: 'dialog-body' }, h('p', { class: 'confirm-text', text: body })),
         h(
-          'li',
-          null,
-          h(
-            'button',
-            {
-              class: `side-item${t.id === state.selectedId ? ' is-on' : ''}`,
-              title: t.goal,
-              onclick: () => void selectTask(t.id),
-            },
-            h('span', { class: `dot ${t.state}` }),
-            h('span', { class: 'side-item-text', text: t.title }),
-            h('span', { class: 'side-item-meta', text: fmtRel(t.updatedAt) }),
-          ),
+          'div',
+          { class: 'dialog-foot' },
+          h('button', { type: 'button', class: 'btn ghost', text: '取消', onclick: () => close(false) }),
+          h('button', {
+            type: 'button',
+            class: `btn ${danger ? 'danger' : 'primary'}`,
+            text: confirmLabel,
+            onclick: () => close(true),
+          }),
         ),
       ),
     );
-  }
-
-  const label = `${state.status.provider ?? '—'} · ${state.status.model ?? ''}`;
-  $('#modelLabel').textContent = label;
-  $('#btnModelInline').textContent = state.status.model ?? '—';
+    document.body.append(veil);
+    veil.querySelector('.btn.ghost')?.focus();
+  });
 }
 
-function setProject(name) {
-  state.project = name;
-  renderSidebar();
+function renderSidebar() {
+  const convs = [...state.conversations.values()].filter((c) => {
+    const tasks = convTasks(c.id);
+    const active = tasks.some((t) => isActiveState(t.state));
+    if (state.filter === 'archived') return Boolean(c.archived);
+    if (c.archived) return false;
+    if (state.filter === 'active') return active;
+    if (state.filter === 'done') return !active;
+    return true;
+  });
+  convs.sort((a, b) => (b.updatedAt ?? 0) - (a.updatedAt ?? 0));
+
+  const sessions = $('#sessions');
+  if (!convs.length) {
+    const text = state.filter === 'archived' ? '还没有归档的对话' : '还没有对话';
+    sessions.replaceChildren(h('li', { class: 'side-empty', text }));
+  } else {
+    sessions.replaceChildren(
+      ...convs.map((c) => {
+        const tasks = convTasks(c.id);
+        const st = conversationState(tasks);
+        const hasCluster = tasks.some((t) => t.cluster);
+        const lastGoal = tasks[tasks.length - 1]?.goal ?? c.title;
+        return h(
+          'li',
+          { class: `side-conv${c.id === state.selectedConvId ? ' is-on' : ''}` },
+          h(
+            'button',
+            {
+              class: `side-item${c.id === state.selectedConvId ? ' is-on' : ''}`,
+              title: lastGoal,
+              onclick: () => selectConversation(c.id),
+            },
+            h('span', { class: `dot ${st}` }),
+            hasCluster ? h('span', { class: 'cluster-mark', text: '簇' }) : null,
+            h('span', { class: 'side-item-text', text: c.title }),
+            tasks.length > 1 ? h('span', { class: 'turn-count', text: `${tasks.length}轮` }) : null,
+            h('span', { class: 'side-item-meta', text: c.archived ? '已归档' : fmtRel(c.updatedAt) }),
+          ),
+          h(
+            'div',
+            { class: 'conv-actions' },
+            h('button', {
+              class: 'conv-act',
+              title: c.archived ? '取消归档' : '归档对话（保留数据，用于后续优化）',
+              text: c.archived ? '↩' : '▣',
+              onclick: (e) => {
+                e.stopPropagation();
+                void archiveConversation(c.id, !c.archived);
+              },
+            }),
+            h('button', {
+              class: 'conv-act danger',
+              title: '删除对话（永久删除，不可恢复）',
+              text: '×',
+              onclick: (e) => {
+                e.stopPropagation();
+                void deleteConversationFlow(c);
+              },
+            }),
+          ),
+        );
+      }),
+    );
+  }
+
+  // 没接任何模型时不说「mock」：那是内部夹具，不是给用户看的东西
+  const unconnected = !state.status.connection && (state.status.provider === 'mock' || !state.status.provider);
+  const label = unconnected
+    ? '未连接模型 · 去连接页接入'
+    : `${state.status.connection?.label ?? state.status.provider ?? '—'} · ${state.status.model ?? ''}`;
+  $('#modelLabel').textContent = label;
+  $('#btnModelInline').textContent = unconnected ? '未连接' : (state.status.model ?? '—');
+  $('#btnModelInline').title = unconnected ? '切换模型（还没连接任何模型）' : `当前 ${state.status.model ?? ''} · 点击切换模型`;
 }
 
 /* ---------------------------- 渲染：顶栏 ---------------------------- */
 
 function renderHead() {
   const head = $('#head');
-  const task = state.selectedId ? state.tasks.get(state.selectedId) : null;
+  const selected = state.selectedId ? state.tasks.get(state.selectedId) : null;
+  const conv = selectedConversation();
+  const turns = conv ? convTasks(conv.id) : selected ? [selected] : [];
+  // 仪表看正在跑的那一轮；都结束了就看选中的那一轮
+  const task = turns.find((t) => t.state === 'running') ?? selected ?? turns[turns.length - 1] ?? null;
 
   const tools = h('div', { class: 'head-tools' });
 
   if (task) {
-    const ratio = Math.min(1, (task.usage?.tokens ?? 0) / Math.max(1, task.budget?.maxTokens ?? 1));
+    const contextTokens = task.usage?.contextTokens ?? 0;
+    const contextWindow = task.usage?.contextWindow ?? task.budget?.maxTokens ?? state.status.contextWindow ?? 0;
+    const ratio = Math.min(1, contextTokens / Math.max(1, contextWindow));
     tools.append(
       h(
         'div',
@@ -477,7 +690,10 @@ function renderHead() {
       ),
       h(
         'div',
-        { class: 'meter', title: `上下文用量：${task.usage?.tokens ?? 0} / ${task.budget?.maxTokens ?? 0} tokens` },
+        {
+          class: 'meter',
+          title: `上下文用量：${contextTokens.toLocaleString()} / ${contextWindow.toLocaleString()} tokens（最近一次模型调用带进上下文的大小；窗口上限来自模型目录）`,
+        },
         h(
           'div',
           { class: 'meter-bar' },
@@ -486,7 +702,7 @@ function renderHead() {
             style: `width:${(ratio * 100).toFixed(1)}%`,
           }),
         ),
-        h('span', { text: `${fmtTokens(task.usage?.tokens)} / ${fmtTokens(task.budget?.maxTokens)}` }),
+        h('span', { text: `${fmtTokens(contextTokens)} / ${fmtTokens(contextWindow)}` }),
       ),
     );
   }
@@ -507,22 +723,55 @@ function renderHead() {
     html: sideOpenIcon(),
   });
 
+  syncStopButton(conv?.id);
+
   if (!task) {
-    head.replaceChildren(sideBtn, h('div', { class: 'head-title', text: '新任务' }), tools);
+    head.replaceChildren(sideBtn, h('div', { class: 'head-title', text: '新对话' }), tools);
     return;
   }
 
+  const st = conv ? conversationState(turns) : task.state;
+  const count = conv && turns.length > 1 ? ` · 共 ${turns.length} 轮` : '';
   head.replaceChildren(
     sideBtn,
     h(
       'div',
       { class: 'head-title' },
-      task.title,
-      h('span', { class: 'head-sub', text: `${projectOf(task)} · ${STATE_LABEL[task.state] ?? task.state}` }),
+      h('span', { class: 'head-name', text: conv?.title ?? task.title }),
+      h('span', {
+        class: 'head-sub',
+        text: `${conv?.archived ? '已归档' : sourceLabel(task)} · ${STATE_LABEL[st] ?? st}${count}`,
+      }),
     ),
-    h('span', { class: `pill state-${task.state}`, text: STATE_LABEL[task.state] ?? task.state }),
+    h('span', { class: `pill state-${st}`, text: STATE_LABEL[st] ?? st }),
     tools,
   );
+}
+
+/** 停止按钮：选中的对话里有活跃任务时才出现 */
+function syncStopButton(convId = state.selectedConvId) {
+  const btn = $('#btnStop');
+  if (!btn) return;
+  btn.hidden = !(convId && conversationActive(convId));
+}
+
+/** 停止当前对话里所有还在跑的任务（含集群成员） */
+async function stopConversation() {
+  const convId = state.selectedConvId;
+  if (!convId) return;
+  const active = convTasks(convId).filter((t) => isActiveState(t.state));
+  if (!active.length) return;
+  let stopped = 0;
+  for (const t of active) {
+    try {
+      await api(`/api/tasks/${encodeURIComponent(t.id)}/cancel`, { method: 'POST', body: {} });
+      stopped += 1;
+    } catch (err) {
+      toast(`停止失败：${err.message}`);
+    }
+  }
+  if (stopped) toast(`已停止 ${stopped} 个正在跑的任务`);
+  syncStopButton();
 }
 
 function sideOpenIcon() {
@@ -562,12 +811,27 @@ function renderStream(scroll = 'keep') {
   liveTaskId = null;
 
   const task = state.selectedId ? state.tasks.get(state.selectedId) : null;
-  if (!task) {
+  const conv = selectedConversation();
+  const turns = conv ? convTasks(conv.id) : task ? [task] : [];
+  // 空态时把「招呼 + 输入框」当成一整块垂直居中，而不是顶在上方留一大片白
+  $('#app').dataset.empty = turns.length ? '' : '1';
+  if (!turns.length) {
     inner.replaceChildren(emptyState());
     return;
   }
 
-  inner.replaceChildren(...buildBlocks(task));
+  // 集群对话里每个执行体是一张独立对话 + 集群卡，点卡片切换；普通对话把所有轮次按顺序连起来
+  const isClusterConv = turns.some((t) => t.cluster);
+  if (isClusterConv) {
+    inner.replaceChildren(...buildBlocks(task ?? turns[0]));
+  } else {
+    const els = [];
+    turns.forEach((t, i) => {
+      if (i > 0) els.push(h('div', { class: 'turn-rule', text: i === 1 ? '继续追问' : `第 ${i + 1} 轮` }));
+      els.push(...buildBlocks(t));
+    });
+    inner.replaceChildren(...els);
+  }
 
   const s = $('#stream');
   if (scroll === 'top') s.scrollTop = 0;
@@ -576,14 +840,15 @@ function renderStream(scroll = 'keep') {
 
 function emptyState() {
   const suggests = [
-    '看看工作区里有什么，再告诉我该从哪下手',
-    '把这份需求拆成可执行的任务清单',
-    '查一下这个报错到底是什么意思',
-    '写一份项目说明，写完放到工作区',
+    '先看看工作区里有什么',
+    '把需求拆成任务清单',
+    '这个报错是什么意思',
+    '写份项目说明',
   ];
   return h(
     'div',
     { class: 'empty' },
+    h('img', { class: 'empty-mark', src: '/icon.svg', alt: '', width: 44, height: 44 }),
     h('h1', { text: '今天想做点什么？' }),
     h('p', { text: '把目标交给 Guys，它会自己拆解、动手，遇到高风险动作再来问你。' }),
     h(
@@ -611,6 +876,8 @@ function buildBlocks(task) {
   const traces = state.traces.get(task.id) ?? [];
   const blocks = [userBlock(task)];
   let lastTool = null;
+
+  if (task.cluster) blocks.push(clusterBlock(task));
 
   for (const t of traces) {
     if (state.view === 'summary' && !SUMMARY_KEEP.has(t.kind)) continue;
@@ -661,8 +928,14 @@ function buildBlocks(task) {
     blocks.push(h('section', { class: 'block' }, labelRow('Guys', '正在输出'), body));
   }
 
-  if (task.result) blocks.push(conclusionBlock(task));
-  else if (task.error) blocks.push(errorBlock(task));
+  if (task.result) {
+    // 收尾那条 agent.message 和 result.digest 常常是同一段话：正文只留一份，
+    // 结论卡退化成「产物 + 反馈」的工具条，否则整段回答会在屏幕上出现两次
+    const lastMsg = [...traces].reverse().find((t) => t.kind === 'agent.message' && t.body?.trim());
+    const dup = !!lastMsg && squashed(lastMsg.body) === squashed(task.result.digest);
+    const block = conclusionBlock(task, { prose: !dup });
+    if (block) blocks.push(block);
+  } else if (task.error) blocks.push(errorBlock(task));
   else if (task.state === 'waiting_approval') blocks.push(note('等待确认', '有动作需要你放行，见上方审批卡。'));
   else if (task.state === 'queued') blocks.push(note('排队中', '等一个空闲的执行体。'));
 
@@ -696,10 +969,52 @@ function userBlock(task) {
   );
 }
 
+/** 集群里每个执行体一行，点一下就切到它的对话 */
+function clusterRows(cluster) {
+  if (!cluster) return [];
+  const list = cluster.members.map((m) => ({ id: m.taskId, role: m.role }));
+  if (cluster.leadTaskId) list.push({ id: cluster.leadTaskId, role: '汇总' });
+  return list.map((x) => ({ ...x, task: state.tasks.get(x.id) }));
+}
+
+function clusterBlock(task) {
+  const cluster = task.cluster ? state.clusters.get(task.cluster.id) : null;
+  const rows = clusterRows(cluster);
+
+  return h(
+    'section',
+    { class: 'block cluster-block' },
+    labelRow(
+      '集群',
+      cluster ? `${cluster.title} · ${CLUSTER_LABEL[cluster.state] ?? cluster.state} · ${rows.length} 个执行体` : '加载中…',
+    ),
+    h(
+      'div',
+      { class: 'cluster-grid' },
+      rows.map((r) =>
+        h(
+          'button',
+          {
+            class: `cluster-card${r.task?.id === task.id ? ' is-on' : ''}`,
+            title: r.task?.goal ?? '',
+            onclick: () => (r.task ? void selectTask(r.task.id) : undefined),
+          },
+          h('span', { class: `dot ${r.task?.state ?? 'queued'}` }),
+          h('span', { class: 'cluster-role', text: r.role }),
+          h('span', { class: 'cluster-state', text: STATE_LABEL[r.task?.state] ?? '—' }),
+          h('span', { class: 'cluster-tokens', text: r.task?.usage?.tokens ? fmtTokens(r.task.usage.tokens) : '' }),
+        ),
+      ),
+    ),
+    cluster?.note ? h('p', { class: 'note warn', text: cluster.note }) : null,
+    h('p', { class: 'note', text: '同一个目标、共享一块工作区；汇总者读完同伴的产出再交付。' }),
+  );
+}
+
 function assistantBlock(t, title = 'Guys') {
   return h(
     'section',
-    { class: 'block' },
+    { class: 'block assistant' },
     labelRow(title, fmtTime(t.at)),
     h('div', { class: 'prose', html: md(t.body) }),
     h('div', { class: 'actions' }, actBtn('复制', () => copy(t.body))),
@@ -807,16 +1122,22 @@ function approvalBlock(t) {
   return h('section', { class: 'block' }, labelRow('Guys', '审批'), card);
 }
 
-function conclusionBlock(task) {
+function squashed(s) {
+  return String(s ?? '').replace(/\s+/g, '');
+}
+
+function conclusionBlock(task, { prose = true } = {}) {
   const r = task.result;
+  const hasArtifacts = !!r.artifacts?.length;
+  if (!prose && !hasArtifacts) return null;
   return h(
     'section',
     { class: 'block' },
-    labelRow('Guys', '结论'),
+    labelRow('Guys', prose ? '结论' : '产物'),
     h(
       'div',
-      { class: 'conclusion' },
-      h('div', { class: 'prose', html: md(r.digest) }),
+      { class: prose ? 'conclusion' : 'conclusion is-compact' },
+      prose ? h('div', { class: 'prose', html: md(r.digest) }) : null,
       r.artifacts?.length
         ? h(
             'div',
@@ -965,6 +1286,30 @@ function renderComposerChips() {
   const box = $('#chips');
   const kids = [];
 
+  // 仓库选择：选中的仓库会被挂进任务工作区（git worktree 出独立分支）
+  const repos = state.repos ?? [];
+  if (repos.length) {
+    const options = [h('option', { value: '', text: '不挂仓库（空工作区）' })];
+    for (const r of repos) options.push(h('option', { value: r.id, text: r.name, title: r.path }));
+    kids.push(
+      h(
+        'label',
+        { class: 'chip chip-select', title: '任务在哪个仓库上干活' },
+        h('span', { class: 'chip-name', text: '仓库' }),
+        h(
+          'select',
+          {
+            value: state.repo ?? '',
+            onchange: (e) => {
+              state.repo = e.target.value;
+            },
+          },
+          ...options,
+        ),
+      ),
+    );
+  }
+
   if (state.editing) {
     kids.push(
       h(
@@ -1035,26 +1380,117 @@ async function uploadFiles(files) {
   }
 }
 
+let desktopEnabledCache = null;
+async function desktopEnabled() {
+  if (desktopEnabledCache !== null) return desktopEnabledCache;
+  try {
+    const d = await api('/api/desktop/status');
+    desktopEnabledCache = Boolean(d?.enabled);
+  } catch {
+    desktopEnabledCache = false;
+  }
+  return desktopEnabledCache;
+}
+
+/** 桌面本地指令的结果浮层：不进对话记录，也不调用模型 */
+function showDesktopResult(command, result) {
+  let box = document.getElementById('desktopResult');
+  if (!box) {
+    box = document.createElement('div');
+    box.id = 'desktopResult';
+    box.className = 'desktop-result';
+    box.addEventListener('click', () => (box.hidden = true));
+    document.body.appendChild(box);
+  }
+  box.replaceChildren();
+  const head = document.createElement('div');
+  head.className = 'desktop-result-head';
+  head.textContent = `桌面指令 · ${command}`;
+  const body = document.createElement('div');
+  body.className = 'desktop-result-body';
+  body.textContent = result || '完成';
+  box.appendChild(head);
+  box.appendChild(body);
+  box.hidden = false;
+  clearTimeout(showDesktopResult.timer);
+  showDesktopResult.timer = setTimeout(() => (box.hidden = true), 9000);
+}
+
+/**
+ * OpenSky 式本地快速路径：输入命中「滚动 / 打开应用 / 快捷键 / 编号 / 工作流 / 指认标注」时
+ * 直接本地执行（敏感动作弹一次确认），不创建任务、不调用模型。返回 true 表示已处理。
+ */
+async function tryDesktopCommand(text) {
+  if (!(await desktopEnabled())) return false;
+  if (text.startsWith('/') || state.editing || state.attachments.length || state.repo) return false;
+  let d;
+  try {
+    d = await api('/api/desktop/command', { method: 'POST', body: { text } });
+  } catch {
+    return false;
+  }
+  if (!d || !d.handled) return false;
+  if (d.needsApproval && d.pendingId) {
+    const steps = Array.isArray(d.review?.steps) ? d.review.steps.slice(0, 10).join('\n') : '';
+    const ok = window.confirm(`${d.review?.summary ?? d.text}\n${steps ? '\n' + steps + '\n' : ''}\n允许执行吗？`);
+    try {
+      d = await api('/api/desktop/confirm', { method: 'POST', body: { id: d.pendingId, allow: ok } });
+    } catch (err) {
+      toast(`确认失败：${err.message}`);
+      return true;
+    }
+  }
+  const resultText = d.text ?? '完成';
+  showDesktopResult(text, resultText);
+  toast(resultText.slice(0, 80));
+  $('#input').value = '';
+  autosize();
+  return true;
+}
+
 async function send(text) {
   if (state.sending) return;
   state.sending = true;
   $('#btnSend').disabled = true;
 
   try {
+    if (await tryDesktopCommand(text)) return;
     const editing = state.editing;
+    // 在当前对话里继续发就是「追问」：带上 conversationId，服务端把前几轮结论和同一个工作区接上；
+    // 「新对话」时 selectedConvId 为空，服务端会新建一段对话。
+    // 集群不再由用户开关：是否拆成多执行体并行由模型自己判断（Router 规划时决定）。
+    const convId = editing ? null : state.selectedConvId;
     const body = {
       text,
       channel: 'http',
-      threadKey: editing ? `${editing.threadKey}:edit:${Date.now()}` : 'web:main',
       attachments: state.attachments.map((a) => a.id),
+      ...(state.repo ? { repo: state.repo } : {}),
+      ...(convId ? { conversationId: convId } : {}),
+      ...(editing ? { threadKey: `${editing.threadKey}:edit:${Date.now()}` } : {}),
     };
     const d = await api('/api/tasks', { method: 'POST', body });
+
     state.attachments = [];
     state.editing = null;
     $('#input').value = '';
     autosize();
     renderComposerChips();
-    if (d.tasks?.length) await selectTask(d.tasks[0].id, { scroll: 'top' });
+    if (d.conversation) state.conversations.set(d.conversation.id, d.conversation);
+    if (d.tasks?.length) {
+      const first = d.tasks[0];
+      const cid = d.conversation?.id ?? first.conversationId;
+      if (cid && !state.conversations.has(cid)) {
+        state.conversations.set(cid, {
+          id: cid,
+          title: first.title ?? '新对话',
+          turns: d.tasks.map((t) => t.id),
+          archived: false,
+          updatedAt: Date.now(),
+        });
+      }
+      for (const t of d.tasks) state.tasks.set(t.id, t);
+      await selectTask(first.id, { scroll: 'bottom' });
+    }
   } catch (err) {
     toast(`发送失败：${err.message}`);
   } finally {
@@ -1063,10 +1499,90 @@ async function send(text) {
   }
 }
 
+async function ensureCommands() {
+  if (state.commands) return state.commands;
+  try {
+    const d = await api('/api/commands');
+    state.commands = d.commands ?? [];
+  } catch {
+    state.commands = [];
+  }
+  return state.commands;
+}
+
+/** 输入以 / 开头时列出命令；上下键选择，Enter 补全并保留后续参数 */
+function setupCommandPalette(input) {
+  const box = $('#cmdPalette');
+  let items = [];
+  let active = 0;
+
+  const close = () => {
+    box.hidden = true;
+    items = [];
+  };
+
+  const paint = () => {
+    box.replaceChildren(
+      ...items.map((cmd, i) =>
+        h(
+          'div',
+          { class: `cmd-item${i === active ? ' active' : ''}`, onclick: () => apply(cmd) },
+          h('span', { class: 'cmd-name', text: `/${cmd.name}` }),
+          h('span', { class: 'cmd-desc', text: cmd.description }),
+          cmd.argumentHint ? h('span', { class: 'cmd-hint', text: cmd.argumentHint }) : null,
+        ),
+      ),
+    );
+    box.hidden = items.length === 0;
+  };
+
+  const apply = (cmd) => {
+    const rest = input.value.replace(/^\/[A-Za-z0-9_-]*/, '').trim();
+    input.value = `/${cmd.name}${rest ? ` ${rest}` : ' '}`;
+    close();
+    input.focus();
+    input.setSelectionRange(input.value.length, input.value.length);
+  };
+
+  const refresh = async () => {
+    const value = input.value;
+    const m = value.match(/^\/([A-Za-z0-9_-]*)$/);
+    if (!m) return close();
+    const list = await ensureCommands();
+    const q = m[1].toLowerCase();
+    items = list.filter((c) => c.name.startsWith(q)).slice(0, 8);
+    active = 0;
+    paint();
+  };
+
+  input.addEventListener('input', () => void refresh());
+  input.addEventListener('blur', () => setTimeout(close, 120));
+  input.addEventListener('keydown', (e) => {
+    if (box.hidden) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      active = (active + 1) % Math.max(1, items.length);
+      paint();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      active = (active - 1 + items.length) % Math.max(1, items.length);
+      paint();
+    } else if ((e.key === 'Tab' || (e.key === 'Enter' && !e.shiftKey && !e.isComposing)) && items[active]) {
+      e.preventDefault();
+      // 同一个元素上还有「Enter 直接发送」的监听，必须立刻截断，否则会连发两次
+      e.stopImmediatePropagation();
+      apply(items[active]);
+    } else if (e.key === 'Escape') {
+      close();
+    }
+  });
+}
+
 function setupComposer() {
   const form = $('#composer');
   const input = $('#input');
 
+  setupCommandPalette(input);
   input.addEventListener('input', autosize);
   input.addEventListener('keydown', (e) => {
     if (e.key === 'Enter' && !e.shiftKey && !e.isComposing) {
@@ -1114,38 +1630,15 @@ function setupComposer() {
   $('#tglThinking').addEventListener('click', () => void setFlags({ thinking: !state.flags.thinking }));
   $('#tglResearch').addEventListener('click', () => void setFlags({ research: !state.flags.research }));
 
-  /* 语音入口：浏览器不支持就藏起来，不做假按钮 */
-  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
-  const voiceBtn = $('#btnVoice');
-  if (SR) {
-    voiceBtn.hidden = false;
-    const rec = new SR();
-    rec.lang = 'zh-CN';
-    rec.interimResults = false;
-    let listening = false;
-    voiceBtn.addEventListener('click', () => {
-      if (listening) {
-        rec.stop();
-        return;
-      }
-      listening = true;
-      voiceBtn.style.color = 'var(--accent)';
-      rec.start();
-    });
-    rec.onresult = (e) => {
-      const text = [...e.results].map((r) => r[0].transcript).join('');
-      input.value = `${input.value}${input.value ? ' ' : ''}${text}`;
-      autosize();
-    };
-    rec.onend = () => {
-      listening = false;
-      voiceBtn.style.color = '';
-    };
-    rec.onerror = () => {
-      listening = false;
-      voiceBtn.style.color = '';
-    };
-  }
+  /* 停止：随时中断当前对话里正在跑的任务 */
+  $('#btnStop').addEventListener('click', () => void stopConversation());
+
+  /* 提示词优化 */
+  bindOptimizeDialog();
+  $('#btnOptimize').addEventListener('click', () => void openOptimize());
+
+  /* 语音：优先服务端转写，其次浏览器自带识别，都不行就藏掉 */
+  void initVoice();
 
   renderComposerChips();
 }
@@ -1251,18 +1744,53 @@ async function saveFile(path, content) {
   }
 }
 
+async function loadTodos(taskId) {
+  try {
+    const d = await api(`/api/todos/${taskId}`);
+    state.todos.set(taskId, d.items ?? []);
+  } catch {
+    state.todos.set(taskId, []);
+  }
+  if (state.panelOpen && state.panelTab === 'detail') renderPanel();
+}
+
+async function loadWorkspaceInfo(taskId) {
+  try {
+    const d = await api(`/api/tasks/${taskId}/snapshots`);
+    state.workspaceInfo.set(taskId, d);
+  } catch {
+    state.workspaceInfo.set(taskId, { snapshots: [], mount: null, diff: '' });
+  }
+  if (state.panelOpen && state.panelTab === 'detail') renderPanel();
+}
+
+async function rollbackTask(taskId, sha) {
+  try {
+    await api(`/api/tasks/${taskId}/rollback`, { method: 'POST', body: { sha } });
+    toast('已回滚到那个快照（回滚前的状态也提交了，随时能再回来）');
+    await loadWorkspaceInfo(taskId);
+    refreshFiles();
+  } catch (err) {
+    toast(`回滚失败：${err.message}`);
+  }
+}
+
 function renderPanel() {
   const body = $('#panelBody');
   $$('#panelTabs .tab').forEach((b) => b.classList.toggle('is-on', b.dataset.tab === state.panelTab));
 
   const task = state.selectedId ? state.tasks.get(state.selectedId) : null;
-  if (!task && state.panelTab !== 'journal') {
+  if (!task && state.panelTab !== 'journal' && state.panelTab !== 'cluster') {
     body.replaceChildren(h('div', { class: 'panel-empty', text: '选一个任务，这里会显示它的产出、细节和日志。' }));
     return;
   }
 
+  if (state.panelTab === 'detail' && task && !state.workspaceInfo.has(task.id)) void loadWorkspaceInfo(task.id);
+  if (state.panelTab === 'detail' && task && !state.todos.has(task.id)) void loadTodos(task.id);
+
   if (state.panelTab === 'preview') body.replaceChildren(...previewTab(task));
   else if (state.panelTab === 'detail') body.replaceChildren(...detailTab(task));
+  else if (state.panelTab === 'cluster') body.replaceChildren(...clusterTab(task));
   else if (state.panelTab === 'terminal') body.replaceChildren(...terminalTab(task));
   else body.replaceChildren(...journalTab());
 }
@@ -1395,7 +1923,70 @@ function detailTab(task) {
       ),
     );
 
+  const ws = state.workspaceInfo.get(task.id);
+  const todoItems = state.todos.get(task.id);
+  const todoSection = h(
+    'section',
+    { class: 'panel-section' },
+    h('h3', { class: 'panel-title', text: '待办清单' }),
+    todoItems === undefined
+      ? h('p', { class: 'note', text: '读取中…' })
+      : todoItems.length === 0
+        ? h('p', { class: 'note', text: '这个任务没写清单（短任务不需要）' })
+        : h(
+            'ul',
+            { class: 'todo-list' },
+            ...todoItems.map((item) =>
+              h(
+                'li',
+                { class: `todo-item ${item.status}` },
+                h('span', { class: 'todo-mark', text: item.status === 'done' ? '✓' : item.status === 'doing' ? '▸' : '○' }),
+                h('span', { text: item.text }),
+              ),
+            ),
+          ),
+  );
+  const versionSection = h(
+    'section',
+    { class: 'panel-section' },
+    h('h3', { class: 'panel-title', text: '工作区版本' }),
+    ws?.mount
+      ? h('p', {
+          class: 'note',
+          text:
+            ws.mount.mode === 'worktree'
+              ? `仓库 ${ws.mount.repo?.name ?? ''} · 分支 ${ws.mount.branch ?? '—'}（主线未动，可直接 push / 开 PR）`
+              : `${ws.mount.repo?.name ?? ''} 的工作副本：${ws.mount.warning ?? '改动不会回到原仓库'}`,
+        })
+      : h('p', { class: 'note', text: '这个工作区没有挂仓库，改动只留在任务目录里' }),
+    ws?.snapshots?.length
+      ? h(
+          'ul',
+          { class: 'snap-list' },
+          ...ws.snapshots.slice(0, 8).map((snap, i) =>
+            h(
+              'li',
+              { class: 'snap-item' },
+              h('span', { class: 'snap-sha', text: snap.sha.slice(0, 7) }),
+              h('span', { class: 'snap-msg', text: snap.message }),
+              i === 0
+                ? h('span', { class: 'snap-tag', text: '当前' })
+                : h('button', {
+                    class: 'snap-btn',
+                    text: '回滚',
+                    title: '把工作区恢复到这一轮',
+                    onclick: () => rollbackTask(task.id, snap.sha),
+                  }),
+            ),
+          ),
+        )
+      : h('p', { class: 'note', text: ws ? '还没有快照（任务跑完一轮就会有一条）' : '读取中…' }),
+    ws?.diff ? h('pre', { class: 'snap-diff', text: ws.diff }) : null,
+  );
+
   return [
+    todoSection,
+    versionSection,
     h(
       'section',
       { class: 'panel-section' },
@@ -1459,8 +2050,74 @@ function detailTab(task) {
   ];
 }
 
-function terminalTab(task) {
-  const traces = state.traces.get(task.id) ?? [];
+function clusterTab(task) {
+  const current = task?.cluster ? state.clusters.get(task.cluster.id) : null;
+  const all = [...state.clusters.values()].sort((a, b) => b.createdAt - a.createdAt);
+  const list = current ? [current] : all;
+
+  if (!list.length) {
+    return [
+      h('div', {
+        class: 'panel-empty',
+        text: '还没有集群。打开输入区的「集群」开关，把一个目标拆给多个执行体并行做，最后自动汇总。',
+      }),
+    ];
+  }
+
+  return list.map((c) => {
+    const rows = clusterRows(c);
+    const tone = c.state === 'done' ? 'low' : c.state === 'running' ? 'medium' : 'high';
+    return h(
+      'section',
+      { class: 'panel-section' },
+      h(
+        'div',
+        { class: 'side-title-row' },
+        h('h3', { class: 'panel-title', text: c.title }),
+        h('span', { class: `pill ${tone}`, text: CLUSTER_LABEL[c.state] ?? c.state }),
+      ),
+      h('p', { class: 'note', text: c.goal }),
+      h(
+        'div',
+        { class: 'file-list' },
+        rows.map((r) =>
+          h(
+            'button',
+            {
+              class: `file-row${r.task?.id === state.selectedId ? ' is-on' : ''}`,
+              onclick: () => (r.task ? void selectTask(r.task.id) : undefined),
+              title: r.task?.goal ?? '',
+            },
+            h('span', { class: `dot ${r.task?.state ?? 'queued'}` }),
+            h('span', { class: 'path', text: r.role }),
+            h('span', { class: 'size', text: `${STATE_LABEL[r.task?.state] ?? '—'}${r.task?.usage?.tokens ? ` · ${fmtTokens(r.task.usage.tokens)}` : ''}` }),
+          ),
+        ),
+      ),
+      h(
+        'div',
+        { class: 'cluster-meta' },
+        h('span', { class: 'mono', text: c.workspace }),
+        c.state === 'running'
+          ? h('button', { class: 'btn ghost small', text: '取消整个集群', onclick: () => void cancelCluster(c) })
+          : null,
+      ),
+    );
+  });
+}
+
+async function cancelCluster(cluster) {
+  const first = cluster.members[0]?.taskId;
+  if (!first) return;
+  try {
+    await api(`/api/tasks/${first}/cancel`, { method: 'POST' });
+    toast('已取消整个集群');
+  } catch (err) {
+    toast(err.message);
+  }
+}
+
+function terminalTab(task) {  const traces = state.traces.get(task.id) ?? [];
   const entries = [];
   let pendingWorker = null;
 
@@ -1593,78 +2250,259 @@ function journalTab() {
 
 /* ---------------------------- 浮层 ---------------------------- */
 
-function showPopover(anchor, content) {
+function showPopover(anchor, content, opts = {}) {
   const pop = $('#popover');
+  pop.classList.toggle('pop-wide', Boolean(opts.wide));
   pop.replaceChildren(...content);
   pop.hidden = false;
 
   const rect = anchor.getBoundingClientRect();
-  const width = 300;
+  const width = opts.width ?? (opts.wide ? 420 : 300);
   const left = Math.min(window.innerWidth - width - 12, Math.max(12, rect.left));
   const top = Math.min(window.innerHeight - pop.offsetHeight - 12, rect.bottom + 8);
   pop.style.left = `${left}px`;
   pop.style.top = `${Math.max(12, top)}px`;
+  pop.style.width = `${width}px`;
+  if (opts.focus) opts.focus();
 }
 
 function hidePopover() {
   $('#popover').hidden = true;
 }
 
+function fmtContextLimit(n) {
+  if (!n) return '';
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n % 1_000_000 === 0 ? 0 : 1)}M`;
+  return `${Math.round(n / 1000)}K`;
+}
+
+/**
+ * 模型切换器（对齐 Claude Code 的 /model 选择器）：
+ * 一个可搜索的列表，把每条连接下的每个模型都列出来，上下键 + 回车即可切换，
+ * 不用离开工作台、也不用去连接页改默认模型。
+ */
 async function openModelPopover(anchor) {
+  let models = state.models;
   try {
     const d = await api('/api/models');
-    state.models = d.models ?? [];
+    models = d.models ?? [];
+    state.models = models;
   } catch (err) {
     toast(err.message);
     return;
   }
 
-  const items = [
-    h('div', { class: 'pop-title', text: '模型' }),
-    ...state.models.map((m) =>
+  const currentConn = state.status.connectionId ?? state.status.connection?.id;
+  const isCurrent = (m, modelName) => {
+    if (modelName !== state.status.model) return false;
+    return m.connectionId ? m.connectionId === currentConn : !currentConn && m.provider === state.status.provider;
+  };
+
+  // 展开成「连接 × 模型」的条目；环境变量内置 provider 也一并列出
+  const entries = [];
+  for (const m of models) {
+    const on = m.connectionId ? m.connectionId === currentConn : !currentConn && m.provider === state.status.provider;
+    if (!m.available && !on) continue;
+    const names = [...new Set([m.model, ...(m.models ?? [])].filter(Boolean))];
+    if (!names.length && m.model) names.push(m.model);
+    for (const name of names) {
+      entries.push({
+        option: m,
+        model: name,
+        group: m.label ?? m.provider ?? '模型',
+        sub: [
+          m.connectionId ? m.label ?? '模型连接' : m.protocol === 'none' ? '内置演示' : m.provider,
+          m.contextWindows?.[name] ? `${fmtContextLimit(m.contextWindows[name])} 上下文` : '',
+          m.thinking ? '原生思考' : '',
+        ]
+          .filter(Boolean)
+          .join(' · '),
+        current: isCurrent(m, name),
+        disabled: !m.available,
+        reason: m.reason,
+      });
+    }
+  }
+
+  const switchTo = async (entry) => {
+    try {
+      const body = entry.option.connectionId
+        ? { connectionId: entry.option.connectionId, model: entry.model }
+        : { provider: entry.option.provider, model: entry.model };
+      const r = await api('/api/model', { method: 'POST', body });
+      state.status.provider = r.current.provider;
+      state.status.model = r.current.model;
+      state.status.connectionId = r.current.connectionId ?? entry.option.connectionId;
+      if (r.contextWindow) state.status.contextWindow = r.contextWindow;
+      hidePopover();
+      await refreshFlags();
+      renderSidebar();
+      renderHead();
+      // 会话头部/进度条按新模型的上下文窗口刷新
+      scheduleStream();
+      toast(`已切到 ${entry.model}`);
+    } catch (err) {
+      toast(err.message);
+    }
+  };
+
+  if (!entries.length) {
+    showPopover(
+      anchor,
+      [
+        h('div', { class: 'pop-title', text: '切换模型' }),
+        h('div', { class: 'pop-empty', text: '还没有可用的模型：先接入一条连接并填好 API Key。' }),
+        h(
+          'a',
+          { class: 'pop-item', href: '/connections' },
+          h(
+            'div',
+            { class: 'pop-item-main' },
+            h('div', { text: '打开模型连接 →' }),
+            h('div', { class: 'pop-item-sub', text: 'DeepSeek / 智谱 / OpenCode Go / 任意兼容网关' }),
+          ),
+        ),
+      ],
+      { wide: true },
+    );
+    return;
+  }
+
+  const searchInput = h('input', {
+    class: 'pop-search',
+    type: 'text',
+    placeholder: '搜索模型或连接…（↑↓ 选择，Enter 切换，Esc 关闭）',
+    autocomplete: 'off',
+    spellcheck: false,
+  });
+  const listBox = h('div', { class: 'model-list', role: 'listbox' });
+  let filtered = entries.slice();
+  let active = Math.max(
+    0,
+    entries.findIndex((e) => e.current),
+  );
+
+  const paint = () => {
+    const rows = [];
+    let lastGroup = '';
+    filtered.forEach((e, idx) => {
+      if (e.group !== lastGroup) {
+        lastGroup = e.group;
+        rows.push(h('div', { class: 'pop-group', text: e.group }));
+      }
+      const row = h(
+        'button',
+        {
+          class: `pop-item model-row${idx === active ? ' is-active' : ''}${e.current ? ' is-on' : ''}`,
+          role: 'option',
+          disabled: e.disabled,
+          title: e.disabled ? e.reason ?? '不可用' : `切换到 ${e.model}`,
+          onmouseenter: () => {
+            if (active !== idx) {
+              active = idx;
+              paint();
+            }
+          },
+          onclick: () => void switchTo(e),
+        },
+        h(
+          'div',
+          { class: 'pop-item-main' },
+          h(
+            'div',
+            { class: 'model-row-name' },
+            h('span', { text: e.model }),
+            e.current ? h('span', { class: 'model-badge', text: '当前' }) : null,
+          ),
+          h('div', { class: 'pop-item-sub', text: e.disabled ? e.reason ?? '不可用' : e.sub }),
+        ),
+        e.current ? h('span', { class: 'model-check', text: '✓' }) : null,
+      );
+      rows.push(row);
+    });
+    if (!rows.length) rows.push(h('div', { class: 'pop-empty', text: '没有匹配的模型' }));
+    listBox.replaceChildren(...rows);
+  };
+
+  const visible = () => filtered.filter((e) => !e.disabled);
+  const move = (delta) => {
+    const vis = visible();
+    if (!vis.length) return;
+    let cur = filtered[active];
+    let pos = vis.indexOf(cur);
+    pos = pos < 0 ? 0 : (pos + delta + vis.length) % vis.length;
+    active = filtered.indexOf(vis[pos]);
+    paint();
+    listBox.querySelector('.is-active')?.scrollIntoView({ block: 'nearest' });
+  };
+
+  searchInput.addEventListener('input', () => {
+    const q = searchInput.value.trim().toLowerCase();
+    filtered = q
+      ? entries.filter((e) => `${e.model} ${e.group} ${e.sub}`.toLowerCase().includes(q))
+      : entries.slice();
+    active = Math.max(
+      0,
+      filtered.findIndex((e) => e.current),
+    );
+    if (active < 0 || active >= filtered.length) active = 0;
+    paint();
+  });
+  searchInput.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      move(1);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      move(-1);
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      const pick = filtered[active];
+      if (pick && !pick.disabled) void switchTo(pick);
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      hidePopover();
+    }
+  });
+
+  paint();
+  showPopover(
+    anchor,
+    [
+      h('div', { class: 'pop-title', text: '切换模型' }),
+      searchInput,
+      listBox,
+      h('div', { class: 'pop-sep' }),
       h(
         'button',
         {
-          class: `pop-item${m.provider === state.status.provider ? ' is-on' : ''}`,
-          disabled: !m.available,
-          onclick: async () => {
-            try {
-              const r = await api('/api/model', { method: 'POST', body: { provider: m.provider, model: m.model } });
-              state.status.provider = r.current.provider;
-              state.status.model = r.current.model;
-              hidePopover();
-              renderSidebar();
-              renderHead();
-              toast(`已切到 ${r.current.model}`);
-              void refreshFlags();
-            } catch (err) {
-              toast(err.message);
-            }
+          class: 'pop-item',
+          onclick: () => {
+            hidePopover();
+            window.location.href = '/connections';
           },
         },
         h(
           'div',
           { class: 'pop-item-main' },
-          h('div', { text: `${m.provider} · ${m.model}` }),
-          h('div', {
-            class: 'pop-item-sub',
-            text: !m.available ? m.reason ?? '不可用' : m.thinking ? '原生支持扩展思考' : '扩展思考走提示词模式',
-          }),
+          h('div', { text: '管理模型连接…' }),
+          h('div', { class: 'pop-item-sub', text: '添加 / 修改 API Key、端点与可用模型列表' }),
         ),
       ),
-    ),
-    h('div', { class: 'pop-sep' }),
-    h('div', { class: 'pop-field' }, h('p', { class: 'note', text: '没有 Key 的 provider 不会被悄悄降级成 mock。' })),
-  ];
-
-  showPopover(anchor, items);
+    ],
+    {
+      wide: true,
+      width: 420,
+      focus: () => searchInput.focus(),
+    },
+  );
 }
 
 async function refreshFlags() {
   try {
     const d = await api('/api/status');
-    state.status = { ...state.status, ...d };
-    state.flags = { thinking: d.thinking, research: d.research };
+    state.status = { ...state.status, ...d, connectionId: d.connection?.id };
+    state.flags = { thinking: d.thinking, research: d.research, selfCheck: d.selfCheck };
     state.nativeThinking = Boolean(d.nativeThinking);
     renderFlags();
     renderSidebar();
@@ -1675,8 +2513,26 @@ async function refreshFlags() {
 
 async function openSettingsPopover(anchor) {
   let facts = [];
+  let factItems = [];
   try {
-    facts = (await api('/api/memory')).facts ?? [];
+    const d = await api('/api/memory');
+    facts = d.facts ?? [];
+    factItems = d.items ?? [];
+  } catch {
+    /* 忽略 */
+  }
+  if (!factItems.length) factItems = facts.map((text, i) => ({ id: `legacy-${i}`, text, tags: [] }));
+
+  let sandboxInfo = null;
+  try {
+    sandboxInfo = await api('/api/sandbox');
+  } catch {
+    /* 旧数据目录或接口异常时不影响设置面板 */
+  }
+
+  let dataset = null;
+  try {
+    dataset = await api('/api/dataset');
   } catch {
     /* 忽略 */
   }
@@ -1721,21 +2577,28 @@ async function openSettingsPopover(anchor) {
   const factList = h('ul', { class: 'fact-list' });
   const drawFacts = () =>
     factList.replaceChildren(
-      ...facts.map((f, i) =>
+      ...factItems.slice(0, 12).map((item) =>
         h(
           'li',
           { class: 'fact' },
-          h('span', { text: f }),
+          h('span', { text: item.text }),
           h('button', {
             text: '×',
-            title: '忘掉',
-            onclick: () => {
-              facts.splice(i, 1);
-              drawFacts();
+            title: '忘掉这条',
+            onclick: async () => {
+              try {
+                const d = await api(`/api/memory/${encodeURIComponent(item.id)}`, { method: 'DELETE' });
+                factItems = d.items ?? factItems.filter((x) => x.id !== item.id);
+                facts = factItems.map((x) => x.text);
+                drawFacts();
+              } catch (err) {
+                toast(err.message);
+              }
             },
           }),
         ),
       ),
+      ...(factItems.length ? [h('li', { class: 'fact-note', text: `共 ${factItems.length} 条，检索时按相关度取前 6 条` })] : []),
     );
   factInput.addEventListener('keydown', async (e) => {
     if (e.key !== 'Enter') return;
@@ -1744,6 +2607,7 @@ async function openSettingsPopover(anchor) {
     try {
       const d = await api('/api/memory', { method: 'POST', body: { fact } });
       facts = d.facts ?? facts;
+      factItems = d.items ?? factItems;
       factInput.value = '';
       drawFacts();
     } catch (err) {
@@ -1767,9 +2631,667 @@ async function openSettingsPopover(anchor) {
     h('div', { class: 'pop-title', text: '外观' }),
     h('div', { class: 'pop-field' }, themeSelect),
     h('div', { class: 'pop-sep' }),
+    h('div', { class: 'pop-title', text: '能力' }),
+    h(
+      'dl',
+      { class: 'kv' },
+      h('dt', { text: '模型' }),
+      h('dd', { text: `${state.status.provider ?? '—'} · ${state.status.model ?? '—'}` }),
+      h('dt', { text: '搜索' }),
+      h('dd', { text: searchLabel() }),
+      h('dt', { text: '语音' }),
+      h('dd', { text: voiceLabel() }),
+      h('dt', { text: '集群' }),
+      h('dd', { text: `${state.clusters.size} 个` }),
+      h('dt', { text: '沙箱' }),
+      h('dd', { text: sandboxLabel(sandboxInfo) }),
+      h('dt', { text: '节点' }),
+      h('dd', { text: nodesLabel() }),
+      h('dt', { text: '记忆' }),
+      h('dd', { text: memoryVectorLabel() }),
+      h('dt', { text: '花费' }),
+      h('dd', { text: costLabel() }),
+    ),
+    h(
+      'label',
+      { class: 'check-row' },
+      h('input', {
+        type: 'checkbox',
+        checked: Boolean(state.flags.selfCheck),
+        onchange: async (e) => {
+          try {
+            const d = await api('/api/flags', { method: 'POST', body: { selfCheck: e.target.checked } });
+            state.flags = d;
+            toast(`结论自检：${e.target.checked ? '开' : '关'}`);
+          } catch (err) {
+            toast(err.message);
+          }
+        },
+      }),
+      h('span', { text: '结论自检（收尾多一次模型调用，不通过会自动补一轮）' }),
+    ),
+    h('div', { class: 'pop-sep' }),
     h('div', { class: 'pop-title', text: '记忆' }),
     h('div', { class: 'pop-field' }, factInput, factList),
+    h('p', {
+      class: 'note',
+      text: '每条记忆都有本地向量（离线可检索）；配了 OPENAI_API_KEY / GEMINI_API_KEY 时会自动升级成语义向量再排一次序。',
+    }),
+    h('p', {
+      class: 'note',
+      text: '主动感知：watch 触发器的 spec 支持 fs:/绝对路径、ci:owner/repo、github:issues:label；外部告警 POST /api/alerts/<令牌>。',
+    }),
+    h('div', { class: 'pop-sep' }),
+    h('div', { class: 'pop-title', text: '版本与更新' }),
+    updateBlock(),
+    h('div', { class: 'pop-sep' }),
+    h('div', { class: 'pop-title', text: '数据与改进' }),
+    h(
+      'div',
+      { class: 'pop-field' },
+      h('p', {
+        class: 'note',
+        text:
+          'Guys 会把任务对话、模型推理摘要和工具调用记录保存在本地数据目录。' +
+          '只有你打开「参与改进」，才会导出这些样本（JSONL）；关掉就一条都不导出，也不上传任何东西。',
+      }),
+      datasetConsentRow(dataset),
+      h('button', {
+        class: 'btn small',
+        text: '导出数据集（JSONL）',
+        onclick: async () => {
+          try {
+            const d = await api('/api/dataset/export', { method: 'POST', body: {} });
+            toast(`已导出 ${d.count} 条到 ${d.path}`);
+          } catch (err) {
+            toast(err.message);
+          }
+        },
+      }),
+      h('p', { class: 'note', text: datasetStatsLabel(dataset) }),
+    ),
   ]);
+}
+
+/**
+ * 设置里的「版本与更新」：检查更新 → 下载（带进度）→ 安装。
+ * 下载/安装都由本地服务做，界面只轮询 /api/update 的状态；
+ * Windows 安装包可以静默覆盖安装并自动重启，其它平台会给出下载好的文件位置。
+ */
+function updateBlock() {
+  const info = h('p', { class: 'note update-info', text: `当前版本 v${state.status.version ?? '—'}` });
+  const fill = h('div', { class: 'update-bar-fill' });
+  const bar = h('div', { class: 'update-bar', hidden: true }, fill);
+  const extra = h('div', { class: 'update-extra' });
+  const actions = h('div', { class: 'update-actions' });
+  const box = h('div', { class: 'update-box' }, info, bar, extra, actions);
+  let timer = 0;
+
+  const stopPoll = () => {
+    clearTimeout(timer);
+    timer = 0;
+  };
+  const poll = () => {
+    stopPoll();
+    timer = setTimeout(async () => {
+      if (!document.body.contains(box)) return;
+      try {
+        const u = await api('/api/update');
+        render(u);
+        if (u.state === 'downloading') poll();
+      } catch {
+        /* 下一轮再说 */
+      }
+    }, 700);
+  };
+
+  const btn = (label, onclick, cls = 'btn small') => h('button', { type: 'button', class: cls, text: label, onclick });
+
+  const render = (u) => {
+    state.update = u;
+    const cur = u?.current ?? state.status.version ?? '—';
+    info.textContent = `当前版本 v${cur}`;
+    extra.replaceChildren();
+    actions.replaceChildren();
+    bar.hidden = true;
+    const st = u?.state ?? 'idle';
+
+    if (st === 'checking') {
+      info.textContent = `正在检查更新…（当前 v${cur}）`;
+      return;
+    }
+    if (st === 'up-to-date') {
+      info.textContent = `已是最新版本 v${cur}`;
+      actions.append(btn('再检查一次', () => void check()));
+      return;
+    }
+    if (st === 'available') {
+      info.textContent = `发现新版本 v${u.latest}（当前 v${cur}）`;
+      if (u.notes) extra.append(h('pre', { class: 'update-notes', text: String(u.notes).slice(0, 1200) }));
+      actions.append(btn(`下载 v${u.latest}${u.assetSize ? `（${fmtBytes(u.assetSize)}）` : ''}`, () => void download()));
+      return;
+    }
+    if (st === 'downloading') {
+      const got = u.downloadedBytes ?? 0;
+      const total = u.assetSize ?? 0;
+      info.textContent = `正在下载 v${u.latest ?? ''}… ${fmtBytes(got)}${total ? ` / ${fmtBytes(total)}` : ''}`;
+      bar.hidden = false;
+      fill.style.width = `${total ? Math.min(100, (got / total) * 100).toFixed(1) : 8}%`;
+      actions.append(btn('下载中…', () => {}, 'btn small').valueOf());
+      actions.firstChild.disabled = true;
+      return;
+    }
+    if (st === 'downloaded') {
+      info.textContent = `v${u.latest} 已下载完成${u.autoInstall ? '，可以一键安装并重启' : '；当前平台需要手动安装'}`;
+      if (u.file) extra.append(h('p', { class: 'note update-file', text: u.file }));
+      if (u.autoInstall) {
+        actions.append(btn('立即安装并重启', () => void install(), 'btn small primary'));
+      } else {
+        if (window.guysDesktop?.showItemInFolder) {
+          actions.append(btn('打开所在文件夹', () => window.guysDesktop.showItemInFolder(u.file)));
+        }
+        actions.append(btn('重新检查', () => void check()));
+      }
+      return;
+    }
+    if (st === 'installing') {
+      info.textContent = u.message ?? '正在启动安装程序…';
+      return;
+    }
+    if (st === 'error') {
+      info.textContent = `当前版本 v${cur}`;
+      extra.append(h('p', { class: 'note warn', text: `检查更新失败：${u.error ?? '未知错误'}` }));
+      actions.append(btn('重试', () => void check()));
+      return;
+    }
+    // idle
+    actions.append(btn('检查更新', () => void check()));
+  };
+
+  const check = async () => {
+    render({ ...(state.update ?? {}), state: 'checking' });
+    try {
+      render(await api('/api/update/check', { method: 'POST', body: {} }));
+    } catch (err) {
+      render({ ...(state.update ?? {}), state: 'error', error: err.message });
+    }
+  };
+  const download = async () => {
+    try {
+      const u = await api('/api/update/download', { method: 'POST', body: {} });
+      render(u);
+      if (u.state === 'downloading' || u.started) poll();
+    } catch (err) {
+      render({ ...(state.update ?? {}), state: 'error', error: err.message });
+    }
+  };
+  const install = async () => {
+    try {
+      const r = await api('/api/update/install', { method: 'POST', body: {} });
+      render({ ...(state.update ?? {}), state: r.ok ? 'installing' : 'error', message: r.message, error: r.ok ? undefined : r.message, file: r.file ?? state.update?.file });
+      if (!r.ok && r.manual) toast(r.message);
+    } catch (err) {
+      render({ ...(state.update ?? {}), state: 'error', error: err.message });
+    }
+  };
+
+  render(state.update ?? { state: 'idle', current: state.status.version });
+  void api('/api/update')
+    .then((u) => {
+      if (u?.state && u.state !== 'idle' && state.update?.state === u.state) render(u);
+      else if (u?.state === 'downloading' || u?.state === 'downloaded') render(u);
+    })
+    .catch(() => {});
+  box._guysCheck = check;
+  return box;
+}
+
+async function autoCheckUpdate() {
+  try {
+    const last = Number(localStorage.getItem('guys.updateCheckedAt') || 0);
+    if (Date.now() - last < 12 * 3600 * 1000) return;
+    const u = await api('/api/update/check', { method: 'POST', body: {} });
+    localStorage.setItem('guys.updateCheckedAt', String(Date.now()));
+    state.update = u;
+    if (u?.hasUpdate) toast(`发现新版本 v${u.latest}：在左下角「设置 → 版本与更新」里下载`);
+  } catch {
+    /* 离线时不打扰 */
+  }
+}
+
+function openUpdateFromMenu() {
+  hidePopover();
+  void openSettingsPopover($('#btnSettings')).then(() => {
+    const box = document.querySelector('.update-box');
+    box?.scrollIntoView({ block: 'nearest' });
+    box?._guysCheck?.();
+  });
+}
+
+function sandboxLabel(info) {
+  const cfg = state.status.sandbox ?? {};
+  const mode = info?.mode ?? cfg.mode ?? '—';
+  const label =
+    mode === 'docker'
+      ? 'docker 容器'
+      : mode === 'namespace'
+        ? 'Linux 命名空间（硬隔离）'
+        : mode === 'process'
+          ? '进程配额（兜底）'
+          : mode === 'none'
+            ? '无隔离'
+            : mode;
+  const limits = cfg.memoryMb ? ` · ${cfg.cpu ?? 1}C / ${cfg.memoryMb}MB / ${Math.round((cfg.timeoutMs ?? 0) / 1000)}s` : '';
+  const note =
+    mode === 'namespace'
+      ? `${cfg.network === false ? '（断网 · ' : '（'}文件系统 / 进程 / 网络 / 内存四重隔离，不依赖 docker）`
+      : mode === 'process'
+        ? '（既没有 docker 也没有命名空间，只有配额，没有文件系统隔离）'
+        : mode === 'docker' && info?.imageReady === false
+          ? '（镜像未拉取，首次运行会尝试拉取）'
+          : mode === 'docker' && cfg.network === false
+            ? '（断网）'
+            : '';
+  return `${label}${limits}${note}`;
+}
+
+function nodesLabel() {
+  const n = state.status.nodes;
+  if (!n || !n.total) return state.status.nodes ? '0 在线（GUYS_NODES=1 可接入）' : '—';
+  const names = (n.nodes ?? []).map((x) => x.name).slice(0, 3).join('、');
+  return `${n.total} 在线${names ? `（${names}）` : ''} · ${n.leases ?? 0} 执行中 · ${n.queued ?? 0} 排队`;
+}
+
+function memoryVectorLabel() {
+  const v = state.status.memoryVectors;
+  if (!v) return '—';
+  const semantic = v.semantic ?? 0;
+  return semantic > 0 ? `语义向量 ${semantic} 条` : `本地向量 ${v.local ?? 0} 条`;
+}
+
+function costLabel() {
+  const c = state.status.cost;
+  if (!c) return '—';
+  const usd = Number(c.spentUsd ?? 0);
+  return `${usd <= 0 ? '$0' : `$${usd.toFixed(usd < 0.01 ? 4 : 2)}`} · ${(c.tokens ?? 0).toLocaleString()} tokens`;
+}
+
+function datasetStatsLabel(dataset) {
+  if (!dataset) return '暂时读不到数据集状态。';
+  const s = dataset.stats ?? {};
+  return `可导出样本 ${s.samples ?? 0} 条（含推理 ${s.reasoning ?? 0} 段、工具调用 ${s.toolCalls ?? 0} 次）`;
+}
+
+function datasetConsentRow(dataset) {
+  const consent = Boolean(dataset?.consent);
+  const checkbox = h('input', {
+    type: 'checkbox',
+    checked: consent,
+    onchange: async (e) => {
+      try {
+        const d = await api('/api/dataset/consent', { method: 'POST', body: { consent: e.target.checked } });
+        state.status.dataset = d;
+        toast(e.target.checked ? '已同意参与改进，导出前会再提醒你' : '已关闭，不会导出任何样本');
+      } catch (err) {
+        toast(err.message);
+      }
+    },
+  });
+  return h('label', { class: 'check-row' }, checkbox, h('span', { text: '参与改进：允许导出对话与推理样本' }));
+}
+
+/**
+ * 首次运行告知：默认不参与。这里必须由人点，不能替他勾上。
+ */
+async function maybeShowDatasetNotice() {
+  const ds = state.status?.dataset;
+  if (!ds || ds.notice || document.getElementById('consentVeil')) return;
+
+  const close = async (consent) => {
+    veiled.remove();
+    try {
+      const d = await api('/api/dataset/consent', { method: 'POST', body: { consent, notice: true } });
+      state.status.dataset = d;
+    } catch (err) {
+      toast(err.message);
+    }
+    if (consent) toast('已同意参与改进，可在设置里随时关掉');
+  };
+
+  const veiled = h(
+    'div',
+    { class: 'dialog-veil', id: 'consentVeil' },
+    h(
+      'div',
+      { class: 'dialog', role: 'dialog', 'aria-modal': 'true' },
+      h('div', { class: 'dialog-head' }, h('h3', { text: '一句实话：数据怎么用' })),
+      h(
+        'div',
+        { class: 'dialog-body' },
+        h('p', {
+          text:
+            'Guys 会把你的任务对话、模型的推理/思维链摘要和工具调用记录保存在本机数据目录，用于崩溃恢复和回放。' +
+            '如果你同意「参与改进」，这些样本可以被导出成 JSONL，用来微调你自己的模型。',
+        }),
+        h('p', {
+          text:
+            '默认不导出、不上传。导出前会在设置里再确认一次；关掉开关就一条都不导。' +
+            '密钥、附件原文和文件绝对路径不会进样本。',
+        }),
+      ),
+      h(
+        'div',
+        { class: 'dialog-foot' },
+        h('button', { class: 'btn ghost', text: '先不参与', onclick: () => close(false) }),
+        h('button', { class: 'btn primary', text: '参与改进', onclick: () => close(true) }),
+      ),
+    ),
+  );
+  document.body.append(veiled);
+}
+
+function searchLabel() {
+  const s = state.status.search;
+  if (!s) return '—';
+  if (s.provider === 'duckduckgo') return 'DuckDuckGo（无 Key 兜底）';
+  return `${s.provider}${s.keyed ? '（已配 Key）' : '（缺 Key，已回落）'}`;
+}
+
+function voiceLabel() {
+  const v = state.status.voice ?? state.voice;
+  if (!v) return '—';
+  if (v.available) return `${v.provider} · ${v.model}`;
+  return state.voice.available ? '浏览器识别' : '不可用';
+}
+
+/* ---------------------------- 语音输入 ---------------------------- */
+
+const hasWebSpeech = () => Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+
+function appendToInput(text) {
+  const input = $('#input');
+  const v = String(text ?? '').trim();
+  if (!v) return;
+  input.value = `${input.value}${input.value && !/\s$/.test(input.value) ? ' ' : ''}${v}`;
+  autosize();
+  input.focus();
+}
+
+/**
+ * 语音入口的真实能力判断：
+ * 服务端配了转写 → MediaRecorder 录音上传（任何浏览器都能用）；
+ * 没配 → 浏览器自带 SpeechRecognition；
+ * 都没有 → 按钮隐藏，不做假按钮。
+ */
+async function initVoice() {
+  const btn = $('#btnVoice');
+  let info = null;
+  try {
+    info = await api('/api/voice');
+  } catch {
+    /* 忽略：退到浏览器识别 */
+  }
+
+  state.voice.server = Boolean(info?.available);
+  state.voice.provider = info?.provider ?? 'none';
+  state.voice.available = Boolean(info?.available) || hasWebSpeech();
+  state.voice.maxBytes = info?.maxBytes ?? 20 * 1024 * 1024;
+  state.voice.maxSeconds = info?.maxSeconds ?? 120;
+  btn.hidden = !state.voice.available;
+
+  if (info?.available) bindRecorderVoice(btn);
+  else if (hasWebSpeech()) bindBrowserVoice(btn);
+
+  btn.title = info?.available
+    ? `语音输入（${info.provider} 转写 · 最长 ${info.maxSeconds ?? 120} 秒）`
+    : '语音输入（浏览器识别）';
+}
+
+function bindRecorderVoice(btn) {
+  const bar = $('#voiceBar');
+  const timeEl = $('#voiceTime');
+  let recorder = null;
+  let chunks = [];
+  let stream = null;
+  let startedAt = 0;
+  let timer = 0;
+  let cancelled = false;
+
+  const resetUi = () => {
+    clearInterval(timer);
+    timer = 0;
+    bar.hidden = true;
+    btn.classList.remove('is-rec');
+    state.voice.recording = false;
+  };
+
+  const start = async () => {
+    if (!navigator.mediaDevices?.getUserMedia) {
+      toast('这个浏览器不支持录音');
+      return;
+    }
+    try {
+      stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    } catch {
+      toast('没有麦克风权限，允许后再试');
+      return;
+    }
+
+    const mime = pickRecorderMime();
+    try {
+      recorder = mime ? new MediaRecorder(stream, { mimeType: mime }) : new MediaRecorder(stream);
+    } catch {
+      toast('这个浏览器不支持录音');
+      stream.getTracks().forEach((t) => t.stop());
+      return;
+    }
+
+    chunks = [];
+    cancelled = false;
+    recorder.ondataavailable = (e) => {
+      if (e.data?.size) chunks.push(e.data);
+    };
+    recorder.onstop = async () => {
+      stream?.getTracks().forEach((t) => t.stop());
+      const type = recorder?.mimeType || 'audio/webm';
+      resetUi();
+      if (cancelled || !chunks.length) return;
+
+      toast('正在转写…');
+      try {
+        const audio = await blobToBase64(new Blob(chunks, { type: type.split(';')[0] }));
+        const d = await api('/api/voice/transcribe', {
+          method: 'POST',
+          body: { audio, mime: type, lang: 'zh-CN' },
+        });
+        appendToInput(d.text ?? '');
+        toast(d.polished ? '已插入语音转写（模型已整理口语）' : `已插入语音转写${d.note ? `：${d.note}` : ''}`);
+      } catch (err) {
+        toast(`转写失败：${err.message}`);
+      }
+    };
+
+    recorder.start();
+    startedAt = Date.now();
+    timeEl.textContent = '00:00';
+    bar.hidden = false;
+    btn.classList.add('is-rec');
+    state.voice.recording = true;
+    timer = setInterval(() => {
+      const s = Math.floor((Date.now() - startedAt) / 1000);
+      const cap = state.voice.maxSeconds || 120;
+      timeEl.textContent = `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`;
+      // 到后端上限自动收尾（DeepSeek 只收 120 秒），避免录了却传不上去
+      if (s >= cap) {
+        toast(`已到 ${cap} 秒上限，自动结束录音`);
+        recorder?.stop();
+      }
+    }, 500);
+  };
+
+  btn.addEventListener('click', () => {
+    if (state.voice.recording) recorder?.stop();
+    else void start();
+  });
+
+  $('#voiceCancel').addEventListener('click', () => {
+    if (!state.voice.recording) return;
+    cancelled = true;
+    recorder?.stop();
+  });
+}
+
+function bindBrowserVoice(btn) {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) return;
+
+  const rec = new SR();
+  rec.lang = 'zh-CN';
+  rec.interimResults = false;
+  let listening = false;
+
+  btn.addEventListener('click', () => {
+    if (listening) {
+      rec.stop();
+      return;
+    }
+    listening = true;
+    state.voice.recording = true;
+    btn.classList.add('is-rec');
+    try {
+      rec.start();
+    } catch {
+      listening = false;
+      state.voice.recording = false;
+      btn.classList.remove('is-rec');
+    }
+  });
+
+  const stop = () => {
+    listening = false;
+    state.voice.recording = false;
+    btn.classList.remove('is-rec');
+  };
+
+  rec.onresult = (e) => {
+    appendToInput([...e.results].map((r) => r[0].transcript).join(''));
+  };
+  rec.onend = stop;
+  rec.onerror = stop;
+}
+
+// 优先 Ogg Opus：DeepSeek /v1/tools/asr 直接吃这个格式，不用服务端转码
+const REC_MIMES = ['audio/ogg;codecs=opus', 'audio/webm;codecs=opus', 'audio/webm', 'audio/mp4'];
+
+function pickRecorderMime() {
+  for (const m of REC_MIMES) {
+    if (window.MediaRecorder?.isTypeSupported?.(m)) return m;
+  }
+  return '';
+}
+
+function blobToBase64(blob) {
+  return new Promise((resolve, reject) => {
+    const reader = new FileReader();
+    reader.onload = () => resolve(String(reader.result).split(',')[1] ?? '');
+    reader.onerror = () => reject(new Error('读取录音失败'));
+    reader.readAsDataURL(blob);
+  });
+}
+
+/* ---------------------------- 提示词优化 ---------------------------- */
+
+function bindOptimizeDialog() {
+  $('#optCancel').addEventListener('click', closeOptimize);
+  $('#optApply').addEventListener('click', applyOptimize);
+  $('#optRetry').addEventListener('click', () => void runOptimize());
+
+  $$('#optMode .seg-btn').forEach((b) =>
+    b.addEventListener('click', () => {
+      if (state.optimize.mode === b.dataset.mode) return;
+      state.optimize.mode = b.dataset.mode;
+      void runOptimize();
+    }),
+  );
+
+  $('#optimizeVeil').addEventListener('click', (e) => {
+    if (e.target === $('#optimizeVeil')) closeOptimize();
+  });
+}
+
+async function openOptimize() {
+  const input = $('#input');
+  const text = input.value.trim();
+  if (!text) {
+    toast('先写一句要做什么，再优化');
+    input.focus();
+    return;
+  }
+  state.optimize = { open: true, mode: state.optimize.mode || 'balanced', loading: false, text, result: null };
+  renderOptimize();
+  await runOptimize();
+}
+
+async function runOptimize() {
+  const s = state.optimize;
+  s.loading = true;
+  renderOptimize();
+  try {
+    s.result = await api('/api/prompt/optimize', { method: 'POST', body: { text: s.text, mode: s.mode } });
+  } catch (err) {
+    toast(`优化失败：${err.message}`);
+    s.open = false;
+  }
+  s.loading = false;
+  renderOptimize();
+}
+
+function closeOptimize() {
+  state.optimize.open = false;
+  renderOptimize();
+}
+
+function applyOptimize() {
+  const r = state.optimize.result;
+  if (!r?.optimized) {
+    toast('还没有可采纳的结果');
+    return;
+  }
+  const input = $('#input');
+  input.value = r.optimized;
+  autosize();
+  input.focus();
+  state.optimize.open = false;
+  renderOptimize();
+  toast('已填入输入框，可以改完再发');
+}
+
+function renderOptimize() {
+  const s = state.optimize;
+  const veil = $('#optimizeVeil');
+  veil.hidden = !s.open;
+  if (!s.open) return;
+
+  $$('#optMode .seg-btn').forEach((b) => b.classList.toggle('is-on', b.dataset.mode === s.mode));
+  $('#optOriginal').textContent = s.text;
+
+  const r = s.result;
+  const out = $('#optResult');
+  out.textContent = s.loading ? '正在改写…' : (r?.optimized ?? '（没有结果）');
+  out.classList.toggle('is-loading', s.loading);
+
+  const tag = $('#optTag');
+  tag.hidden = !r;
+  if (r) {
+    tag.textContent = r.fallback ? '本地规则' : `${r.provider} · ${r.ms}ms`;
+    tag.dataset.kind = r.fallback ? 'local' : 'model';
+  }
+
+  $('#optNotes').replaceChildren(...(r?.notes ?? []).map((n) => h('li', { text: n })));
+  $('#optHint').textContent = r?.fallback
+    ? '当前没有模型输出，这是本地规则整理的结果：只补结构，不编造你没说过的需求。'
+    : '只改表达方式，不新增你没有说过的需求。';
+  $('#optApply').disabled = !r?.optimized || s.loading;
 }
 
 /* ---------------------------- 启动 ---------------------------- */
@@ -1792,6 +3314,7 @@ function setupGlobal() {
   $('#btnModel').addEventListener('click', (e) => void openModelPopover(e.currentTarget));
   $('#btnModelInline').addEventListener('click', (e) => void openModelPopover(e.currentTarget));
   $('#btnSettings').addEventListener('click', (e) => void openSettingsPopover(e.currentTarget));
+  $('#btnQuit')?.addEventListener('click', () => void quitGuys());
 
   $$('#panelTabs .tab').forEach((btn) =>
     btn.addEventListener('click', () => {
@@ -1828,12 +3351,50 @@ function setupGlobal() {
     } else if (mod && e.key.toLowerCase() === 'k') {
       e.preventDefault();
       newTask();
+    } else if (mod && e.key.toLowerCase() === 'j') {
+      e.preventDefault();
+      void openOptimize();
     } else if (e.key === 'Escape') {
-      hidePopover();
+      if (state.optimize.open) {
+        closeOptimize();
+      } else if (!$('#popover').hidden) {
+        hidePopover();
+      } else if (document.querySelector('.dialog-veil')) {
+        /* 让弹窗自己处理 */
+      } else if (e.target?.id === 'input' && e.target.value.startsWith('/')) {
+        /* 命令补全的 Esc */
+      } else if (state.selectedConvId && conversationActive(state.selectedConvId)) {
+        // 对齐 Claude Code：Esc 中断当前正在跑的任务
+        e.preventDefault();
+        void stopConversation();
+      }
     }
   });
 
   matchMedia('(prefers-color-scheme: dark)').addEventListener('change', applyTheme);
+}
+
+/** 退出：黑窗没了之后，这是最直接的关机入口（等价于 Guys.exe stop） */
+async function quitGuys() {
+  if (!window.confirm('退出 Guys？正在跑的任务会被中断，后台进程会关掉。')) return;
+  try {
+    await api('/api/shutdown', { method: 'POST', body: { reason: '界面点击退出' } });
+    document.body.insertAdjacentHTML(
+      'beforeend',
+      '<div class="bye"><div class="bye-card"><h2>Guys 已退出</h2><p>后台进程已关闭，可以关掉这个标签页了。</p></div></div>',
+    );
+  } catch (err) {
+    toast(`退出失败：${err.message}`);
+  }
+}
+
+async function loadRepos() {
+  try {
+    const d = await api('/api/repos');
+    state.repos = d.repos ?? [];
+  } catch {
+    state.repos = [];
+  }
 }
 
 async function boot() {
@@ -1844,6 +3405,7 @@ async function boot() {
   renderAll();
 
   connect();
+  void loadRepos().then(() => renderComposerChips());
   try {
     const [status, journal] = await Promise.all([api('/api/status'), api('/api/journal?limit=200')]);
     state.status = status;
@@ -1856,6 +3418,8 @@ async function boot() {
   } catch {
     /* SSE 会兜底 */
   }
+  window.__guysCheckUpdate = openUpdateFromMenu;
+  setTimeout(() => void autoCheckUpdate(), 3500);
 }
 
 boot();

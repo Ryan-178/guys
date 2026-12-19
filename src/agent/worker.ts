@@ -1,6 +1,7 @@
 import type {
   Approval,
   Artifact,
+  FailureKind,
   PolicyDecision,
   Task,
   ToolCall,
@@ -9,14 +10,14 @@ import type {
 } from '../types.js';
 import type { Store } from '../kernel/store.js';
 import type { ToolRegistry } from '../tools/registry.js';
-import type { ModelProvider } from '../types.js';
+import type { ModelProvider, ProviderName } from '../types.js';
+import { costOf } from '../kernel/pricing.js';
 import { Policy, summarizeAction } from './policy.js';
 import { compactMessages, foldedCount, workerSystemPrompt, workerUserPrompt } from './context.js';
-import { prepareWorkspace } from '../runtime/workspace.js';
+import { backgroundNoticeText } from '../runtime/background.js';
+import { prepareWorkspace, stageAttachments } from '../runtime/workspace.js';
 import { id, log, now, safeJson, truncate, estimateTokens, COLORS } from '../kernel/util.js';
 import type { ChatMessage } from '../types.js';
-import { copyFile, mkdir } from 'node:fs/promises';
-import { basename, resolve } from 'node:path';
 
 export interface WorkerDeps {
   store: Store;
@@ -27,8 +28,40 @@ export interface WorkerDeps {
   /** 流式 token 回调，给 SSE 用 */
   onStream?: (taskId: string, delta: string) => void;
   onFinished: (task: Task) => void;
+  /** 工具钩子：preToolUse 可拦截，postToolUse 用来看/收尾 */
+  hooks?: () => import('../kernel/hooks.js').HookRunner | undefined;
+  /** 已启用技能的清单（名字 + 用途），每轮现取，装了新技能不用重启 */
+  skillsSummary?: () => string;
+  /** 文件策略档位（read-only / workspace-write / full），每轮现取，热切换立即生效 */
+  fsProfile?: () => import('../types.js').FsProfile;
+  /** 子 Agent 可选模型清单（写进系统提示，供主 Agent 调 agent.delegate 时选择） */
+  subagentModels?: () => string;
+  /** 桌面操作能力说明（computer.screen / computer.act）；不传则不注入这段提示 */
+  computer?: () => string;
+  /** 后台任务池：完成通知注入 + 收尾清理 */
+  background?: import('../runtime/background.js').BackgroundTasks;
   /** 运行期开关（扩展思考 / Research），由 Orchestrator 提供，可热切换 */
-  flags?: () => { thinking: boolean; research: boolean };
+  flags?: () => { thinking: boolean; research: boolean; selfCheck?: boolean };
+  /**
+   * 远端执行时，审批不在这里等人，而是交给节点代理转给服务端。
+   * 本地 Worker 不传这个钩子，行为完全不变。
+   */
+  requestApproval?: (
+    approval: Approval,
+    signal: AbortSignal,
+  ) => Promise<{ approved: boolean; by: string; note?: string }>;
+  /**
+   * 每次模型调用后回调：用量账本在这里落一条。
+   * 传 usage 原样交给对方计价，Worker 自己不重复算一遍。
+   */
+  onUsage?: (input: {
+    kind: 'task' | 'selfcheck' | 'subagent';
+    taskId: string;
+    provider: string;
+    model: string;
+    connectionId?: string;
+    usage: import('../types.js').ChatUsage;
+  }) => void;
 }
 
 interface Waiter {
@@ -44,6 +77,9 @@ interface Waiter {
 export class Worker {
   readonly info: WorkerInfo;
   private abort?: AbortController;
+  private systemAbort = false;
+  private pausedMs = 0;
+  private pauseStart = 0;
   private waiters = new Map<string, Waiter>();
   private artifacts: Artifact[] = [];
 
@@ -73,14 +109,17 @@ export class Worker {
 
   async run(task: Task): Promise<void> {
     this.abort = new AbortController();
+    this.systemAbort = false;
     this.artifacts = [];
+    this.pausedMs = 0;
+    this.pauseStart = 0;
     const startedAt = now();
 
     this.patchTask(task.id, {
       state: 'running',
       workerId: this.id,
       attempts: task.attempts + 1,
-      usage: { ...task.usage, startedAt },
+      usage: { ...task.usage, startedAt, contextWindow: task.budget.maxTokens },
     });
     this.patchWorker({ state: 'busy', taskId: task.id, startedAt, step: 0, tokens: 0, heartbeatAt: startedAt });
 
@@ -88,6 +127,9 @@ export class Worker {
     const flags = this.deps.flags?.() ?? { thinking: false, research: false };
     const attachmentNames = await stageAttachments(task, workspace);
     const nativeThinking = this.deps.provider.supportsThinking === true;
+    // 长模型调用可能超过看门狗的 120 秒阈值：心跳必须独立于「每一步」继续跳
+    const beat = setInterval(() => this.patchWorker({ heartbeatAt: now() }), 15_000);
+    beat.unref?.();
 
     const messages: ChatMessage[] = [
       {
@@ -97,6 +139,10 @@ export class Worker {
           // provider 原生支持时不要再用提示词逼它「先写理由」，避免两套机制打架
           thinking: flags.thinking && !nativeThinking,
           attachments: attachmentNames,
+          skills: this.deps.skillsSummary?.() ?? '',
+          subagents: this.deps.subagentModels?.() ?? '',
+          computer: this.deps.computer?.() ?? '',
+          history: task.history ?? '',
         }),
       },
       { role: 'user', content: workerUserPrompt(task) },
@@ -104,6 +150,8 @@ export class Worker {
 
     let steps = 0;
     let tokens = 0;
+    let costUsd = 0;
+    let selfChecked = false;
     let finalText = '';
     let failure: string | undefined;
     let completed = false;
@@ -118,14 +166,22 @@ export class Worker {
           failure = `达到步数上限（${task.budget.maxSteps} 步），任务未收敛`;
           break;
         }
-        if (tokens > task.budget.maxTokens) {
-          failure = `超出 token 预算（${tokens} > ${task.budget.maxTokens}）`;
+        // 等人类审批的时间不算执行时间，否则人离开 20 分钟回来，任务已经被自己的预算判死
+        if (now() - startedAt - this.pausedMs > task.budget.maxWallMs) {
+          failure = `超过任务最长执行时间（${Math.round(task.budget.maxWallMs / 60000)} 分钟）`;
           break;
         }
-
         steps += 1;
         this.patchWorker({ step: steps, heartbeatAt: now() });
         this.trace(task, 'agent.thinking', `第 ${steps} 步`, '');
+
+        // 后台任务完成通知：在下一轮模型调用前作为一条系统消息塞进上下文，不用模型轮询
+        const notices = this.deps.background?.drainNotices(task.id) ?? [];
+        for (const done of notices) {
+          const text = backgroundNoticeText(done, this.deps.background?.readOutput(done.id) ?? '');
+          messages.push({ role: 'user', content: text });
+          this.trace(task, 'system', '后台任务结束', `${done.id} · ${done.state} · ${done.command.slice(0, 120)}`);
+        }
 
         // 上下文压缩：只在折叠量真的变大时留一条痕，避免每步刷屏
         const folded = foldedCount(messages);
@@ -135,15 +191,39 @@ export class Worker {
         }
 
         const res = await this.deps.provider.chat({
-          messages: compactMessages(messages),
+          messages: fitContext(messages, task.budget.maxTokens),
           tools: this.deps.tools.schemas(),
           signal: this.abort.signal,
           onToken: (delta) => this.deps.onStream?.(task.id, delta),
           thinking: flags.thinking,
         });
 
-        tokens += res.usage.promptTokens + res.usage.completionTokens;
+        const usageTotal =
+          res.usage.promptTokens +
+          res.usage.completionTokens +
+          (res.usage.cacheReadTokens ?? 0) +
+          (res.usage.cacheWriteTokens ?? 0);
+        tokens += usageTotal;
+        // 上下文进度 = 这次请求真正带进去的 token（输入 + 缓存），不是累计账单
+        const contextTokens =
+          res.usage.promptTokens + (res.usage.cacheReadTokens ?? 0) + (res.usage.cacheWriteTokens ?? 0);
+        costUsd += costOf(
+          this.deps.provider.name as ProviderName,
+          this.deps.provider.model,
+          res.usage,
+        ).total;
+        this.deps.onUsage?.({
+          kind: 'task',
+          taskId: task.id,
+          provider: this.deps.provider.name,
+          model: this.deps.provider.model,
+          usage: res.usage,
+        });
         this.patchWorker({ tokens, heartbeatAt: now() });
+        // 实时把用量/上下文写回任务：界面上的进度条每步都动，而不是等结束才蹦一下
+        this.patchTask(task.id, {
+          usage: { steps, tokens, costUsd, contextTokens, contextWindow: task.budget.maxTokens },
+        });
         messages.push(res.message);
 
         if (res.reasoning) {
@@ -155,25 +235,59 @@ export class Worker {
         }
 
         if (!res.message.toolCalls?.length) {
-          finalText = res.message.content.trim();
+          const candidate = res.message.content.trim();
+
+          // 自检：先让模型自己判一次「这个结论站不站得住」，不过就带着意见重来一轮。
+          // 只做一次，防止自我怀疑无限循环；mock 模型不做（它没有判断力）。
+          if (flags.selfCheck && !selfChecked && candidate && this.deps.provider.name !== 'mock') {
+            selfChecked = true;
+            const check = await this.selfCheck(task, messages, candidate);
+            this.trace(task, 'system', '自检', check.note);
+            this.patchTask(task.id, { selfCheck: check });
+            if (!check.ok) {
+              messages.push({ role: 'user', content: `自检意见：${check.note}。请补齐后再给结论。` });
+              continue;
+            }
+          }
+
+          finalText = candidate;
           completed = true;
           break;
         }
 
+        // 工具结果里的图片（computer.screen 的截图等）在所有 tool 消息之后，作为一条 user 消息进下一轮：
+        // OpenAI Chat 的 tool 消息只能带文本，Anthropic/Gemini/Responses 同样把图片放在 user 内容里
+        const toolImages: import('../types.js').ChatImage[] = [];
         for (const call of res.message.toolCalls) {
-          const output = await this.runTool(task, workspace, call);
-          messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: output });
+          const result = await this.runTool(task, workspace, call);
+          messages.push({ role: 'tool', toolCallId: call.id, name: call.name, content: result.output });
+          if (result.images?.length) toolImages.push(...result.images);
+        }
+        if (toolImages.length) {
+          messages.push({
+            role: 'user',
+            content: `（上面工具返回的最新屏幕截图，共 ${toolImages.length} 张；坐标以截图左上角为原点，单位是截图像素。）`,
+            images: toolImages.slice(0, 4),
+          });
         }
       }
     } catch (err) {
       if (err instanceof AbortedError) {
-        this.finish(task, 'cancelled', { error: '被取消' });
+        clearInterval(beat);
+        // 系统级中止：任务状态由 Watchdog 决定（重排 / 失败），这里只负责退出执行体
+        if (!this.systemAbort) this.finish(task, 'cancelled', { error: '被取消' });
         this.patchWorker({ state: 'idle', taskId: undefined, heartbeatAt: now() });
         return;
       }
       failure = (err as Error).message;
     }
 
+    clearInterval(beat);
+    // 任务收尾：它名下的后台进程一并清理，避免留下孤儿；有残留时留一条系统记录
+    const leftoverBg = this.deps.background?.stopAllForTask(task.id) ?? 0;
+    if (leftoverBg > 0) {
+      this.trace(task, 'system', '后台任务清理', `任务结束时还有 ${leftoverBg} 个后台命令在跑，已一并终止。`);
+    }
     const endedAt = now();
     if (completed && !failure) {
       const digest = finalText || '任务完成，但没有输出结论。';
@@ -187,12 +301,14 @@ export class Worker {
       this.trace(task, 'worker.report', '完成', digest);
       log(this.name, `✔ ${task.title}`, COLORS.green);
     } else {
-      this.finish(task, 'failed', { error: failure ?? '未知错误' });
-      this.trace(task, 'worker.report', '失败', failure ?? '未知错误');
+      const reason = failure ?? '未知错误';
+      this.finish(task, 'failed', { error: reason, failureKind: classifyFailure(reason) });
+      this.trace(task, 'worker.report', '失败', reason);
       log(this.name, `✖ ${task.title}: ${failure}`, COLORS.red);
     }
 
-    this.patchTask(task.id, { usage: { steps, tokens, startedAt, endedAt } });
+    this.patchTask(task.id, { usage: { steps, tokens, costUsd, startedAt, endedAt } });
+    this.deps.policy.clearSession(task.id);
     this.patchWorker({ state: 'idle', taskId: undefined, heartbeatAt: now() });
 
     const latest = this.deps.store.tasks.get(task.id);
@@ -203,15 +319,19 @@ export class Worker {
   /* 工具执行 + 策略闸口                                            */
   /* ------------------------------------------------------------ */
 
-  private async runTool(task: Task, workspace: string, call: ToolCall): Promise<string> {
+  private async runTool(
+    task: Task,
+    workspace: string,
+    call: ToolCall,
+  ): Promise<{ output: string; images?: import('../types.js').ChatImage[] }> {
     const tool = this.deps.tools.get(call.name);
     if (!tool) {
       this.trace(task, 'tool.result', call.name, `未知工具：${call.name}`);
-      return `工具不存在：${call.name}。可用工具：${this.deps.tools.names().join(', ')}`;
+      return { output: `工具不存在：${call.name}。可用工具：${this.deps.tools.names().join(', ')}` };
     }
 
     const args = safeJson<Record<string, unknown>>(call.arguments || '{}', {});
-    const decision = this.deps.policy.decide({ tool: call.name, args });
+    const decision = this.deps.policy.decide({ tool: call.name, args, session: task.id });
 
     this.trace(task, 'tool.call', call.name, summarizeAction({ tool: call.name, args }), {
       args: redact(args),
@@ -219,16 +339,27 @@ export class Worker {
       verdict: decision.verdict,
     });
 
+    // 钩子排在策略之前：用户的 preToolUse 能拦住策略允许的动作（例如「禁写 package.json」）
+    const hooks = this.deps.hooks?.();
+    if (hooks) {
+      const pre = hooks.pre(call.name, args, workspace);
+      if (pre.blocked) {
+        this.trace(task, 'tool.result', call.name, `钩子阻止：${pre.reason}`);
+        return { output: `钩子阻止（preToolUse）：${pre.reason}。换一种做法，或先说明为什么必须这么做。` };
+      }
+      if (pre.output) this.trace(task, 'system', '钩子', pre.output);
+    }
+
     if (decision.verdict === 'deny') {
       this.trace(task, 'tool.result', call.name, `策略拒绝：${decision.reason}`);
-      return `策略拒绝（${decision.risk}）：${decision.reason}。换一种做法，不要重复同样的调用。`;
+      return { output: `策略拒绝（${decision.risk}）：${decision.reason}。换一种做法，不要重复同样的调用。` };
     }
 
     if (decision.verdict === 'ask') {
       const approved = await this.askApproval(task, call.name, args, decision);
       if (!approved) {
         this.trace(task, 'tool.result', call.name, '人类拒绝');
-        return '人类拒绝了这一步。请给出不需要该动作的替代方案，或直接说明卡在哪里。';
+        return { output: '人类拒绝了这一步。请给出不需要该动作的替代方案，或直接说明卡在哪里。' };
       }
     }
 
@@ -236,27 +367,39 @@ export class Worker {
       task,
       workspace,
       signal: this.abort!.signal,
+      fsProfile: this.deps.fsProfile?.(),
       report: (text: string) => this.trace(task, 'system', '进度', text),
     };
 
     try {
       const result = await tool.run(args, ctx);
+      if (hooks) {
+        const note = hooks.post(call.name, args, workspace, result.output);
+        if (note) this.trace(task, 'system', '钩子', note);
+      }
       this.collectArtifacts(call.name, args, result.data);
       this.trace(task, 'tool.result', call.name, truncate(result.output, 3000), {
         ok: result.ok,
         ...(result.data ?? {}),
+        ...(result.images?.length ? { images: result.images.length } : {}),
       });
-      return result.output;
+      return { output: result.output, images: result.images };
     } catch (err) {
       const message = (err as Error).message;
       this.trace(task, 'tool.result', call.name, `执行失败：${message}`);
-      return `工具执行失败：${message}`;
+      return { output: `工具执行失败：${message}` };
     }
   }
 
   private collectArtifacts(tool: string, args: Record<string, unknown>, data?: Record<string, unknown>): void {
     if (tool === 'fs.write' && typeof args.path === 'string') {
       this.artifacts.push({ kind: 'file', title: args.path, ref: args.path });
+    }
+    if (tool === 'fs.patch' && Array.isArray(data?.ops)) {
+      for (const op of data.ops as Array<{ path?: string; to?: string }>) {
+        const p = op.to ?? op.path;
+        if (p) this.artifacts.push({ kind: 'file', title: p, ref: p });
+      }
     }
     if (tool === 'github.pr' && data?.url) {
       this.artifacts.push({ kind: 'pr', title: String(args.title ?? 'Pull Request'), ref: String(data.url) });
@@ -292,6 +435,30 @@ export class Worker {
       risk: decision.risk,
     });
     this.patchTask(task.id, { state: 'waiting_approval' });
+    this.pauseStart = now();
+
+    if (this.deps.requestApproval) {
+      const signal = this.abort!.signal;
+      return this.deps
+        .requestApproval(approval, signal)
+        .then((decision) => {
+          this.resumeClock();
+          this.deps.store.write('approval.updated', {
+            id: approval.id,
+            state: decision.approved ? 'approved' : 'rejected',
+            resolvedAt: now(),
+            resolvedBy: decision.by,
+            note: decision.note,
+          });
+          this.patchTask(task.id, { state: 'running' });
+          return decision.approved;
+        })
+        .catch(() => {
+          this.resumeClock();
+          this.patchTask(task.id, { state: 'running' });
+          return false;
+        });
+    }
 
     return new Promise<boolean>((resolve) => {
       // 等人审批期间必须继续心跳：否则看门狗会把「正在等人类」误判成「卡死」
@@ -300,6 +467,7 @@ export class Worker {
 
       const done = (ok: boolean) => {
         clearInterval(beat);
+        this.resumeClock();
         resolve(ok);
       };
 
@@ -312,6 +480,12 @@ export class Worker {
         { once: true },
       );
     });
+  }
+
+  private resumeClock(): void {
+    if (!this.pauseStart) return;
+    this.pausedMs += now() - this.pauseStart;
+    this.pauseStart = 0;
   }
 
   /** 由 Orchestrator 调用：人已经做出决定 */
@@ -341,7 +515,8 @@ export class Worker {
     return true;
   }
 
-  cancel(reason = 'cancelled'): void {
+  cancel(reason = 'cancelled', system = false): void {
+    if (system) this.systemAbort = true;
     log(this.name, `⏹ ${reason}`, COLORS.yellow);
     this.abort?.abort();
     for (const [, w] of this.waiters) w.resolve(false);
@@ -355,6 +530,46 @@ export class Worker {
   /* ------------------------------------------------------------ */
   /* 内部写操作                                                     */
   /* ------------------------------------------------------------ */
+
+  /** 一次性的结论自检，输出必须短，不能把预算花在自我表扬上 */
+  private async selfCheck(
+    task: Task,
+    messages: ChatMessage[],
+    conclusion: string,
+  ): Promise<{ ok: boolean; note: string }> {
+    try {
+      const res = await this.deps.provider.chat({
+        messages: [
+          ...messages.slice(0, 2),
+          { role: 'assistant', content: conclusion },
+          {
+            role: 'user',
+            content: [
+              '请审视你刚给出的结论：它是否证明了目标真的完成了？',
+              '只回一行：`OK` 或 `NG: <一句话原因 + 还缺什么>`。不要解释过程。',
+            ].join('\n'),
+          },
+        ],
+        tools: [],
+        temperature: 0,
+        maxTokens: 160,
+        signal: this.abort?.signal,
+      });
+      this.deps.onUsage?.({
+        kind: 'selfcheck',
+        taskId: task.id,
+        provider: this.deps.provider.name,
+        model: this.deps.provider.model,
+        usage: res.usage,
+      });
+      const text = res.message.content.trim();
+      if (/^ok\b/i.test(text)) return { ok: true, note: '自检通过' };
+      const note = text.replace(/^ng[:：]?\s*/i, '').slice(0, 200) || '自检未通过，但没给出原因';
+      return { ok: false, note };
+    } catch (err) {
+      return { ok: true, note: `自检调用失败，按通过处理：${(err as Error).message.slice(0, 80)}` };
+    }
+  }
 
   private finish(task: Task, state: 'done' | 'failed' | 'cancelled', patch: Partial<Task>): void {
     this.patchTask(task.id, { state, ...patch });
@@ -383,6 +598,53 @@ export class Worker {
   }
 }
 
+/**
+ * 失败归因：把「报错原文」压成一个可统计的类别。
+ * 不做智能推断，只认几类高频特征；认不出就老实写 unknown。
+ */
+export function classifyFailure(message: string): FailureKind {
+  const text = message.toLowerCase();
+  if (/401|403|unauthorized|forbidden|api key|permission denied|权限/.test(text)) return 'permission';
+  if (/429|rate limit|quota|context length|max_tokens|token 预算|超出.*预算/.test(text)) return 'budget';
+  if (/provider|openai|anthropic|gemini|grok|deepseek|model|502|503|500/.test(text)) return 'model';
+  if (/enoent|eacces|econnrefused|enotfound|fetch failed|network|timeout|超时|域名解析/.test(text)) return 'environment';
+  if (/obsolete|歧义|不清楚|需求|goal/.test(text)) return 'requirement';
+  return 'unknown';
+}
+
+
+/**
+ * 按 token 预算装上下文：先用常规压缩，仍超就把尾部留得更短；
+ * 最后兜底裁剪超长单条消息。上下文窗口来自 models.dev（未知时是 1M），一般不会走到最后一步。
+ */
+export function fitContext(messages: ChatMessage[], limitTokens: number): ChatMessage[] {
+  const limit = Math.max(16_000, limitTokens || 1_000_000);
+  const estimate = (list: ChatMessage[]) =>
+    list.reduce(
+      (n, m) =>
+        n +
+        estimateTokens(m.content ?? '') +
+        (m.toolCalls?.reduce((k, c) => k + estimateTokens(c.name) + estimateTokens(c.arguments), 0) ?? 0) +
+        (m.images?.length ? 1200 * m.images.length : 0),
+      0,
+    );
+  if (estimate(messages) <= limit * 0.8) return compactMessages(messages);
+  for (const keepTail of [10, 6, 3]) {
+    const compacted = compactMessages(messages, keepTail);
+    if (estimate(compacted) <= limit * 0.8) return compacted;
+  }
+  const compacted = compactMessages(messages, 2);
+  if (estimate(compacted) <= limit * 0.92) return compacted;
+  const budget = Math.floor((limit * 0.9) / Math.max(1, compacted.length));
+  return compacted.map((m) => {
+    const tokens = estimateTokens(m.content ?? '');
+    if (tokens <= budget) return m;
+    const keep = Math.max(400, Math.floor(((m.content ?? '').length * budget) / Math.max(1, tokens)));
+    const text = m.content ?? '';
+    return { ...m, content: `${text.slice(0, Math.floor(keep * 0.6))}\n…（超出上下文窗口，中间已裁剪）…\n${text.slice(-Math.floor(keep * 0.4))}` };
+  });
+}
+
 class AbortedError extends Error {
   constructor() {
     super('aborted');
@@ -394,26 +656,6 @@ class AbortedError extends Error {
  * 把随任务投递的附件复制进任务工作区。
  * 复制而不是软链：工作区可能被归档、清理，软链会变成死链。
  */
-async function stageAttachments(task: Task, workspace: string): Promise<string[]> {
-  const list = task.attachments ?? [];
-  if (list.length === 0) return [];
-
-  const dir = resolve(workspace, 'attachments');
-  await mkdir(dir, { recursive: true });
-
-  const names: string[] = [];
-  for (const att of list) {
-    const safe = basename(att.name).replace(/[^\w.\-一-龥]+/g, '_') || 'attachment';
-    try {
-      await copyFile(att.ref, resolve(dir, safe));
-      names.push(safe);
-    } catch (err) {
-      log('worker', `附件复制失败 ${att.name}：${(err as Error).message}`, COLORS.yellow);
-    }
-  }
-  return names;
-}
-
 /** 日志里不留完整密钥/长文本 */
 function redact(args: Record<string, unknown>): Record<string, unknown> {
   const out: Record<string, unknown> = {};

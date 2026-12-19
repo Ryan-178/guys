@@ -1,19 +1,22 @@
 import { mkdir, readdir, readFile, stat, writeFile } from 'node:fs/promises';
-import { dirname, isAbsolute, relative, resolve, sep } from 'node:path';
-import type { Tool } from '../types.js';
+import { dirname, relative, resolve, sep } from 'node:path';
+import type { Tool, ToolContext } from '../types.js';
 import { argNumber, argString } from './registry.js';
+import { FsGuard, type FsAccess } from '../kernel/fsguard.js';
 
 const MAX_READ = 20_000;
 
-/** 所有文件操作都被钉死在任务工作区内 —— 这是 Policy 之外的第二道物理边界 */
-function inside(workspace: string, p: string): string {
-  const abs = isAbsolute(p) ? p : resolve(workspace, p);
-  const root = resolve(workspace);
-  const rel = relative(root, abs);
-  if (rel.startsWith('..') || (rel !== '' && rel.startsWith(`..${sep}`)) || isAbsolute(rel)) {
-    throw new Error(`路径越界：${p} 不在工作区 ${root} 内`);
-  }
-  return abs;
+/**
+ * 所有文件操作都被钉死在任务工作区内 —— 这是 Policy 之外的第二道物理边界。
+ * 具体规则在 kernel/fsguard.ts：三档权限 + 受保护元数据 + symlink 边界。
+ */
+function guardOf(ctx: ToolContext): FsGuard {
+  return new FsGuard({ workspace: ctx.workspace, profile: ctx.fsProfile });
+}
+
+function inside(ctx: ToolContext, p: string, access: FsAccess = 'read'): string {
+  const verdict = guardOf(ctx).assert(p, access);
+  return verdict.abs;
 }
 
 export const readTool: Tool = {
@@ -34,7 +37,7 @@ export const readTool: Tool = {
   async run(args, ctx) {
     const path = argString(args, 'path');
     if (!path) return { ok: false, output: '缺少 path 参数' };
-    const abs = inside(ctx.workspace, path);
+    const abs = inside(ctx, path, 'read');
     const raw = await readFile(abs, 'utf8');
     const offset = argNumber(args, 'offset', 0);
     const limit = argNumber(args, 'limit', 0);
@@ -60,7 +63,7 @@ export const listTool: Tool = {
   },
   async run(args, ctx) {
     const path = argString(args, 'path', '.');
-    const abs = inside(ctx.workspace, path);
+    const abs = inside(ctx, path, 'read');
     const entries = await readdir(abs, { withFileTypes: true });
     const lines = entries
       .filter((e) => !e.name.startsWith('.git'))
@@ -89,7 +92,7 @@ export const writeTool: Tool = {
     const path = argString(args, 'path');
     const content = argString(args, 'content');
     if (!path) return { ok: false, output: '缺少 path 参数' };
-    const abs = inside(ctx.workspace, path);
+    const abs = inside(ctx, path, 'write');
     await mkdir(dirname(abs), { recursive: true });
     await writeFile(abs, content, 'utf8');
     ctx.report(`已写入 ${path}（${content.length} 字符）`);
@@ -120,7 +123,7 @@ export const searchTool: Tool = {
     } catch (e) {
       return { ok: false, output: `正则非法：${(e as Error).message}` };
     }
-    const start = inside(ctx.workspace, argString(args, 'path', '.'));
+    const start = inside(ctx, argString(args, 'path', '.'), 'read');
     const max = argNumber(args, 'maxResults', 50);
     const hits: string[] = [];
 

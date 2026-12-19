@@ -1,5 +1,5 @@
 import type { Store } from '../kernel/store.js';
-import type { Worker } from '../agent/worker.js';
+import type { Executor } from './nodes.js';
 import type { Task } from '../types.js';
 import { log, now, COLORS } from '../kernel/util.js';
 
@@ -36,8 +36,9 @@ export class Watchdog {
 
   constructor(
     private readonly store: Store,
-    private readonly workers: () => Worker[],
+    private readonly workers: () => Executor[],
     private readonly opts: Partial<WatchdogOptions> = {},
+    private readonly onChange?: () => void,
   ) {}
 
   private get o(): WatchdogOptions {
@@ -82,7 +83,7 @@ export class Watchdog {
       if (worker.info.state !== 'busy') continue;
       if (t - worker.info.heartbeatAt > o.staleMs) {
         log('watchdog', `worker ${worker.info.name} 无心跳，重启它`, COLORS.yellow);
-        worker.cancel('心跳超时');
+        worker.cancel('心跳超时', true);
         const taskId = worker.info.taskId;
         const task = taskId ? this.store.tasks.get(taskId) : undefined;
         if (task) this.requeue(task, '心跳超时');
@@ -90,11 +91,13 @@ export class Watchdog {
     }
 
     for (const task of this.store.tasks.values()) {
-      if (task.state !== 'running' && task.state !== 'waiting_approval') continue;
+      // 等人类审批的时长不算任务执行时长，否则 20 分钟没人看就把活杀了
+      if (task.state !== 'running') continue;
       const startedAt = task.usage.startedAt ?? task.createdAt;
-      if (t - startedAt > o.maxWallMs) {
+      const approvalMs = task.usage.approvalMs ?? 0;
+      if (t - startedAt - approvalMs > o.maxWallMs) {
         const worker = this.workers().find((w) => w.info.taskId === task.id);
-        worker?.cancel('超时');
+        worker?.cancel('超时', true);
         this.store.write('task.updated', {
           id: task.id,
           state: 'failed',
@@ -114,6 +117,7 @@ export class Watchdog {
   }
 
   private requeue(task: Task, reason: string): void {
+    if (task.state === 'done' || task.state === 'failed' || task.state === 'cancelled') return;
     const attempts = task.attempts ?? 0;
     if (attempts >= this.o.maxAttempts) {
       this.store.write('task.updated', {
@@ -131,5 +135,7 @@ export class Watchdog {
       updatedAt: now(),
     });
     log('watchdog', `↻ ${task.title} 重新排队（${reason}）`, COLORS.yellow);
+    // 系统取消不会走 Worker.onFinished，必须由这里叫一次调度，否则任务会一直躺在 queued
+    this.onChange?.();
   }
 }

@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>扩展与运维 · Guys</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem('guys.theme') || 'auto';
+    </script>
+    <link rel="stylesheet" href="/settings.css" />
+  </head>
+  <body class="set-body">
+    <header class="set-top">
+      <a class="set-back" href="/" title="回到工作台">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 5l-7 7 7 7" />
+        </svg>
+        <span>工作台</span>
+      </a>
+      <div class="set-title">
+        <h1>扩展与运维</h1>
+        <p>模型目录、MCP、工具钩子、租户、审计与健康——一个页面看全，能改的就地改。</p>
+      </div>
+      <div class="set-top-actions">
+        <a class="btn ghost" href="/connections">模型连接</a>
+        <button class="btn ghost" id="btnTheme">深色</button>
+        <button class="btn ghost" id="btnReload" title="重新读取所有状态">刷新</button>
+      </div>
+    </header>
+
+    <main class="set-shell" id="shell">
+      <nav class="set-nav" id="nav"></nav>
+      <section class="set-main" id="main">
+        <div class="set-loading">读取中…</div>
+      </section>
+    </main>
+
+    <div class="set-toast" id="toast" hidden></div>
+    <script src="/settings.js" type="module"></script>
+  </body>
+</html>

@@ -1,7 +1,7 @@
 {
   "name": "guys",
-  "version": "0.1.0",
-  "description": "Guys — a persistent, cross-platform, multi-task Super Agent runtime. Router + Workers.",
+  "version": "1.7.0",
+  "description": "Guys — a persistent, cross-platform Super Agent workbench: multi-model, agent clusters, voice input, long-term memory.",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -23,7 +23,14 @@
     "demo": "tsx src/index.ts demo",
     "build": "tsup",
     "typecheck": "tsc --noEmit",
-    "test": "tsx --test test/*.test.ts"
+    "test": "tsx --test test/*.test.ts",
+    "coverage": "tsx --test --experimental-test-coverage test/*.test.ts",
+    "build:exe": "node scripts/build-exe.mjs",
+    "build:exe:all": "node scripts/build-exe.mjs all",
+    "build:desktop": "node desktop/scripts/build.mjs",
+    "dist:desktop:win": "cd desktop && npm run dist:win",
+    "dist:desktop:linux": "cd desktop && npm run dist:linux",
+    "dist:desktop:mac": "cd desktop && npm run dist:mac"
   },
   "dependencies": {
     "express": "^4.21.2",
@@ -32,6 +39,9 @@
   "devDependencies": {
     "@types/express": "^4.17.21",
     "@types/node": "^22.10.5",
+    "png-to-ico": "^3.0.2",
+    "resedit": "^3.1.1",
+    "sharp": "^0.35.6",
     "tsup": "^8.3.5",
     "tsx": "^4.19.2",
     "typescript": "^5.7.2"

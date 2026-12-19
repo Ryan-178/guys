@@ -1,0 +1,46 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>用量与成本 · Guys</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem('guys.theme') || 'auto';
+    </script>
+    <link rel="stylesheet" href="/usage.css" />
+  </head>
+  <body class="use-body">
+    <header class="use-top">
+      <a class="use-back" href="/" title="回到工作台">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 5l-7 7 7 7" />
+        </svg>
+        <span>工作台</span>
+      </a>
+
+      <div class="use-title">
+        <h1>用量与成本</h1>
+        <p>按调用记账：输入、输出、缓存读、缓存写分开算，价格取 models.dev 目录价。订阅套餐同样按目录价估算。</p>
+      </div>
+
+      <div class="use-top-actions">
+        <div class="use-range" id="range">
+          <button data-days="7">7 天</button>
+          <button data-days="30" class="is-on">30 天</button>
+        </div>
+        <a class="btn ghost" href="/connections">模型连接</a>
+        <button class="btn ghost" id="btnTheme" title="切换深浅色">深色</button>
+        <button class="btn ghost" id="btnRefresh" title="重新拉取">刷新</button>
+      </div>
+    </header>
+
+    <main class="use-shell" id="shell">
+      <div class="use-skeleton">正在读取账本…</div>
+    </main>
+
+    <div class="use-toast" id="toast" hidden></div>
+    <script src="/usage.js" type="module"></script>
+  </body>
+</html>

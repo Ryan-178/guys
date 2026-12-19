@@ -10,6 +10,15 @@ export class CliSink implements ChannelSink {
   }
 }
 
+/** headless（--json）模式：结论由 CLI 统一输出 JSON，通道层闭嘴 */
+export class SilentSink implements ChannelSink {
+  readonly kind = 'cli' as const;
+
+  async send(): Promise<void> {
+    // 故意不写任何东西
+  }
+}
+
 /** 系统内部 / 定时任务：只写日志 */
 export class LogSink implements ChannelSink {
   readonly kind = 'cron' as const;

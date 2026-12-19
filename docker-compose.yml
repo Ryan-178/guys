@@ -1,0 +1,59 @@
+# Guys 部署示例
+#
+# 单实例（本机 / 单机服务器）：
+#   docker compose up -d
+#   docker compose logs -f guys
+#
+# 多租户「硬隔离」只有一个正确姿势：一租户一进程。
+# 同进程里租户只做到「API 层隔离」（各自的令牌、任务列表、RBAC），
+# 工作区与记忆仍然共享同一份 dataDir，那是软隔离，不要拿它当强隔离卖。
+# 需要强隔离就按下面对 guys-b / guys-c 的写法加实例，每个实例独立卷 + GUYS_TENANT。
+
+services:
+  guys:
+    build: .
+    image: guys:latest
+    container_name: guys
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:8787:8787"   # 对外暴露请走反向代理并开 TLS，不要把 8787 直接开到公网
+    environment:
+      GUYS_HOST: 0.0.0.0
+      GUYS_PORT: "8787"
+      GUYS_DATA_DIR: /data
+      GUYS_TENANT: default      # 这个进程只服务这一个租户
+      GUYS_AUTH_TOKEN: ${GUYS_AUTH_TOKEN:?需要在 .env 里设置 GUYS_AUTH_TOKEN}
+      GUYS_PROVIDER: ${GUYS_PROVIDER:-deepseek}
+      DEEPSEEK_API_KEY: ${DEEPSEEK_API_KEY:-}
+      GUYS_SANDBOX: process     # 容器内 unshare 不可用，显式声明，别让它假装
+    volumes:
+      - guys-data:/data
+    # 让沙箱里的 ulimit -v 真正生效前先给容器上限，防一个坏任务把宿主机吃光
+    mem_limit: 4g
+    cpus: "2.0"
+    healthcheck:
+      test: ["CMD", "node", "-e", "fetch('http://127.0.0.1:8787/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+
+  # ---------------------------------------------------------------
+  # 第二个租户（硬隔离）。取消注释即可起，端口换成 8788。
+  # ---------------------------------------------------------------
+  # guys-b:
+  #   image: guys:latest
+  #   container_name: guys-b
+  #   restart: unless-stopped
+  #   ports:
+  #     - "127.0.0.1:8788:8787"
+  #   environment:
+  #     GUYS_TENANT: tenant-b
+  #     GUYS_AUTH_TOKEN: ${GUYS_B_TOKEN:?}
+  #     GUYS_SANDBOX: process
+  #   volumes:
+  #     - guys-data-b:/data
+  #   mem_limit: 4g
+
+volumes:
+  guys-data:
+  # guys-data-b:

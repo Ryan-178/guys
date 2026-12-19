@@ -1,3 +1,5 @@
+import { readdirSync, statSync } from 'node:fs';
+import { resolve } from 'node:path';
 import type { Trigger } from '../types.js';
 import type { Store } from '../kernel/store.js';
 import type { Router } from '../agent/router.js';
@@ -98,8 +100,8 @@ export interface SchedulerDeps {
  * 事件驱动调度器。
  *
  * - cron：按分钟粒度触发周期性任务（日报、巡检、每日构建）
- * - watch：盯住外部资源（目前实现 GitHub issue 标签轮询）
- * - webhook：由 HTTP 层直接投递，不经这里
+ * - watch：盯住外部资源 —— GitHub issue、文件系统、GitHub Actions CI
+ * - webhook：由 HTTP 层直接投递，不经这里（`/api/alerts/:token`）
  */
 export class Scheduler {
   private timer?: NodeJS.Timeout;
@@ -138,6 +140,10 @@ export class Scheduler {
         if (fields && cronMatches(fields, at)) await this.fire(trigger, '定时触发');
       } else if (trigger.kind === 'watch' && trigger.spec.startsWith('github:issues')) {
         await this.pollGithubIssues(trigger);
+      } else if (trigger.kind === 'watch' && trigger.spec.startsWith('fs:')) {
+        await this.pollFilesystem(trigger);
+      } else if (trigger.kind === 'watch' && trigger.spec.startsWith('ci:')) {
+        await this.pollCi(trigger);
       }
     }
   }
@@ -160,18 +166,119 @@ export class Scheduler {
     return Math.floor(trigger.lastFiredAt / 60_000) === Math.floor(at.getTime() / 60_000);
   }
 
-  private async fire(trigger: Trigger, reason: string): Promise<void> {
+  private async fire(trigger: Trigger, reason: string, channel: 'cron' | 'system' | 'github' = 'cron'): Promise<void> {
     this.deps.store.write('trigger.updated', { id: trigger.id, lastFiredAt: now() });
     log('scheduler', `⚡ ${trigger.title}（${reason}）`, COLORS.blue);
     await this.deps.router.submit({
       id: id('evt'),
-      channel: 'cron',
-      threadKey: `cron:${trigger.id}`,
+      channel,
+      threadKey: `${channel}:${trigger.id}`,
       actor: 'scheduler',
       text: trigger.goal,
       meta: { triggerId: trigger.id, reason },
       at: now(),
     });
+  }
+
+  /* --------------------------- 文件系统 --------------------------- */
+
+  private lastFs = new Map<string, Map<string, string>>();
+
+  /**
+   * 盯住一个目录：只比 mtime + size，不做内容哈希 —— 目的是「知道变了」，
+   * 不是做审计。首次只建立基线，不触发，避免一启动就炸一堆任务。
+   */
+  private async pollFilesystem(trigger: Trigger): Promise<void> {
+    const root = trigger.spec.slice('fs:'.length).trim();
+    if (!root) return;
+    const nowAt = now();
+    if (trigger.lastFiredAt && nowAt - trigger.lastFiredAt < 60_000) return;
+
+    const snapshot = new Map<string, string>();
+    const walk = (dir: string, depth: number): void => {
+      if (depth > 3 || snapshot.size > 300) return;
+      let entries: string[];
+      try {
+        entries = readdirSync(dir);
+      } catch {
+        return;
+      }
+      for (const name of entries) {
+        if (snapshot.size > 300) return;
+        if (name.startsWith('.') || name === 'node_modules') continue;
+        const abs = resolve(dir, name);
+        try {
+          const info = statSync(abs);
+          if (info.isDirectory()) {
+            walk(abs, depth + 1);
+          } else {
+            snapshot.set(abs, `${info.mtimeMs}:${info.size}`);
+          }
+        } catch {
+          /* 文件在扫描途中消失，忽略 */
+        }
+      }
+    };
+    walk(resolve(root), 0);
+
+    const prev = this.lastFs.get(trigger.id);
+    this.lastFs.set(trigger.id, snapshot);
+    if (!prev) return; // 首轮建立基线
+
+    const changed: string[] = [];
+    for (const [file, stamp] of snapshot) {
+      if (prev.get(file) !== stamp) changed.push(file);
+    }
+    for (const file of prev.keys()) {
+      if (!snapshot.has(file)) changed.push(`${file}（已删除）`);
+    }
+    if (!changed.length) return;
+
+    await this.fire(
+      trigger,
+      `文件变化：${changed
+        .slice(0, 5)
+        .map((f) => f.replace(root, '.'))
+        .join('、')}${changed.length > 5 ? ` 等 ${changed.length} 个` : ''}`,
+      'system',
+    );
+  }
+
+  /* --------------------------- GitHub Actions --------------------------- */
+
+  private lastCiRun = new Map<string, number>();
+
+  /** 只对「新的失败」叫醒人：首次轮询记下最新 run，不把历史失败当成刚发生 */
+  private async pollCi(trigger: Trigger): Promise<void> {
+    const token = process.env.GITHUB_TOKEN ?? process.env.GH_TOKEN;
+    const repo = trigger.spec.slice('ci:'.length).trim();
+    if (!token || !repo.includes('/')) return;
+
+    try {
+      const res = await fetch(`https://api.github.com/repos/${repo}/actions/runs?per_page=5`, {
+        headers: { accept: 'application/vnd.github+json', authorization: `Bearer ${token}` },
+      });
+      if (!res.ok) return;
+      const json = (await res.json()) as {
+        workflow_runs?: Array<{ id: number; name?: string; head_branch?: string; conclusion?: string | null; html_url?: string }>;
+      };
+      const runs = json.workflow_runs ?? [];
+      const newest = runs[0]?.id ?? 0;
+      const seen = this.lastCiRun.get(trigger.id);
+      this.lastCiRun.set(trigger.id, Math.max(newest, seen ?? 0));
+      if (seen === undefined) return;
+
+      const fresh = runs.filter((r) => r.id > seen && ['failure', 'timed_out', 'startup_failure'].includes(r.conclusion ?? ''));
+      for (const run of fresh.slice(0, 3)) {
+        await this.fire(
+          trigger,
+          `CI 失败：${run.name ?? 'workflow'} @ ${run.head_branch ?? '?'} ${run.html_url ?? ''}`.trim(),
+          'github',
+        );
+      }
+    } catch {
+      // 网络抖动不抛
+    }
   }
 
   /* --------------------------- GitHub issue 轮询 --------------------------- */

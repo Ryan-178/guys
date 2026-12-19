@@ -1,0 +1,89 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="auto">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>技能 · Guys</title>
+    <link rel="icon" href="/icon.svg" type="image/svg+xml" />
+    <link rel="stylesheet" href="/styles.css" />
+    <script>
+      document.documentElement.dataset.theme = localStorage.getItem('guys.theme') || 'auto';
+    </script>
+    <link rel="stylesheet" href="/skills.css" />
+  </head>
+  <body class="sk-body">
+    <header class="sk-top">
+      <a class="sk-back" href="/" title="回到工作台">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round">
+          <path d="M15 5l-7 7 7 7" />
+        </svg>
+        <span>工作台</span>
+      </a>
+
+      <div class="sk-title">
+        <h1>技能</h1>
+        <p>装一次，之后每次任务都能用。系统提示里只放「名字 + 什么时候用」，模型要动手时才读全文——技能再多也不吃上下文。</p>
+      </div>
+
+      <div class="sk-top-actions">
+        <span class="sk-stat" id="stat">—</span>
+        <button class="btn" id="btnInstall">安装技能</button>
+        <button class="btn ghost" id="btnTheme" title="切换深浅色">深色</button>
+      </div>
+    </header>
+
+    <main class="sk-shell">
+      <section class="sk-list" id="list" aria-label="技能列表">
+        <div class="sk-skeleton">正在读取技能库…</div>
+      </section>
+
+      <section class="sk-detail" id="detail" aria-label="技能详情">
+        <div class="sk-empty">
+          <h2>还没选技能</h2>
+          <p>左边点一个看流程，或者直接装一个新的。</p>
+          <ul>
+            <li><b>拖一个 .zip</b>：包里要有 <code>SKILL.md</code></li>
+            <li><b>贴一段 markdown</b>：开头写 <code>---</code> 加 name / description 最省事</li>
+            <li><b>填服务器路径</b>：指向一个含 <code>SKILL.md</code> 的目录</li>
+          </ul>
+        </div>
+      </section>
+    </main>
+
+    <!-- 安装抽屉 -->
+    <div class="sk-modal" id="modal" hidden>
+      <div class="sk-card" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+        <header>
+          <h2 id="modalTitle">安装技能</h2>
+          <button class="sk-x" id="btnClose" aria-label="关闭">✕</button>
+        </header>
+
+        <div class="sk-drop" id="drop">
+          <input type="file" id="file" accept=".zip,.md" hidden />
+          <p><b>把 .zip 或 .md 拖进来</b>，或者 <button class="sk-link" id="btnPick">选文件</button></p>
+          <small>zip 里可以带一层目录；单个技能不超过 4MB</small>
+        </div>
+
+        <div class="sk-or"><span>或者</span></div>
+
+        <label class="sk-field">
+          <span>贴 SKILL.md 内容</span>
+          <textarea id="text" rows="7" placeholder="---&#10;name: 我的技能&#10;description: 什么时候用它&#10;---&#10;&#10;# 做法&#10;1. …"></textarea>
+        </label>
+
+        <label class="sk-field">
+          <span>或者给服务器上的目录 / 文件路径</span>
+          <input id="path" type="text" placeholder="/home/user/my-skill 或 /home/user/skill.zip" />
+        </label>
+
+        <footer>
+          <span class="sk-hint" id="hint"></span>
+          <button class="btn" id="btnSubmit">安装</button>
+        </footer>
+      </div>
+    </div>
+
+    <div class="sk-toast" id="toast" hidden></div>
+    <script src="/skills.js" type="module"></script>
+  </body>
+</html>
